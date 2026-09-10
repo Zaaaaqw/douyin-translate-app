@@ -108,6 +108,16 @@ button { color: inherit; }
 .detail-card label { display: block; margin-bottom: 5px; color: var(--muted); font-size: 10px; font-weight: 850; text-transform: uppercase; letter-spacing: .1em; }
 .detail-card p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .detail-card video { width: 100%; max-height: 480px; border-radius: 11px; background: #111; }
+.publish-panel { padding: 18px; border-radius: 16px; background: var(--ink); color: #fff; }
+.publish-panel > label { display: block; margin-bottom: 9px; font-size: 14px; font-weight: 850; }
+.publish-panel video { display: block; width: 100%; max-height: 420px; margin-bottom: 12px; border-radius: 11px; background: #000; }
+.publish-panel textarea { width: 100%; resize: vertical; border: 1px solid #4b504a; border-radius: 11px; padding: 12px; color: #fff; background: #292c27; outline: none; }
+.publish-panel textarea:focus { border-color: var(--lime); }
+.publish-music, .publish-result { color: #c7cbc3; font-size: 11px; }
+.publish-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 13px; }
+.publish-actions button, .publish-actions a { border: 1px solid #50554e; border-radius: 10px; padding: 10px 12px; color: #fff; background: #30342e; text-decoration: none; cursor: pointer; font-size: 11px; font-weight: 800; }
+.publish-actions .publish-primary { color: var(--ink); background: var(--lime); border-color: var(--lime); }
+.publish-result { min-height: 17px; margin: 12px 0 0; }
 
 @media (max-width: 760px) {
   .topbar { height: 60px; padding: 0 16px; }
@@ -135,6 +145,9 @@ button { color: inherit; }
   .task-main { grid-column: 1; grid-row: 1; min-width: 0; }
   .task-thumb { width: 44px; height: 44px; }
   .drawer { width: 100%; height: 88%; margin-top: auto; border-radius: 22px 22px 0 0; }
+  .publish-actions { display: grid; grid-template-columns: 1fr 1fr; }
+  .publish-actions .publish-primary { grid-column: 1 / -1; padding: 13px; }
+  .publish-actions a, .publish-actions button { text-align: center; }
   .drawer[open] { animation-name: rise-in; }
   @keyframes rise-in { from { transform: translateY(30px); opacity: .5; } }
 }

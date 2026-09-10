@@ -369,6 +369,119 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual(legacy.status_code, 200)
         self.assertIn('id="captureVideo"', legacy.text)
 
+    def _ready_job(self, media_path, media_kind="original"):
+        job = self.store.create("one", "original")
+        return self.store.update(
+            job["job_id"],
+            status="ready",
+            stage="publish",
+            progress=100,
+            video_id="video-1",
+            result={
+                "video_id": "video-1",
+                "effective_mode": "dubbed" if media_kind == "dubbed" else "original",
+                "speech_detected": media_kind == "dubbed",
+                "media_kind": media_kind,
+                "media_path": str(media_path),
+                "caption": "Visit Shanghai #Shanghai",
+                "music_recommendations": [
+                    {"title": "Hot Song", "artist": "Artist", "tiktok_search_query": "Hot Song Artist"}
+                ],
+            },
+        )
+
+    def test_publish_package_hides_filesystem_path(self):
+        library = Path(self.temporary.name) / "library"
+        library.mkdir()
+        media = library / "source.mp4"
+        media.write_bytes(b"video")
+        job = self._ready_job(media)
+
+        with patch.object(app_module, "default_library_root", return_value=library):
+            response = self.client.get(
+                f"/api/workflows/{job['job_id']}/publish-package", auth=self.auth
+            )
+
+        self.assertEqual(response.status_code, 200)
+        package = response.json()["package"]
+        self.assertEqual(package["media_kind"], "original")
+        self.assertEqual(package["caption"], "Visit Shanghai #Shanghai")
+        self.assertTrue(package["media_url"].endswith("/download"))
+        self.assertNotIn("media_path", package)
+        self.assertNotIn(str(media), response.text)
+
+    def test_studio_handoff_uses_original_or_dubbed_job_media(self):
+        library = Path(self.temporary.name) / "library"
+        library.mkdir()
+        source = library / "source.mp4"
+        dubbed = library / "dubbed.mp4"
+        source.write_bytes(b"source")
+        dubbed.write_bytes(b"dubbed")
+
+        with patch.object(app_module, "default_library_root", return_value=library), patch.object(
+            app_module, "launch_studio_assist", return_value={"job_id": "studio-1"}
+        ) as launch:
+            original_job = self._ready_job(source, "original")
+            original = self.client.post(
+                f"/api/workflows/{original_job['job_id']}/studio",
+                json={"caption": "Original caption", "visibility": "everyone"},
+                auth=self.auth,
+            )
+            self.assertEqual(original.status_code, 200)
+            self.assertEqual(launch.call_args.kwargs["video_path"], source.resolve())
+
+            dubbed_job = self._ready_job(dubbed, "dubbed")
+            dubbed_response = self.client.post(
+                f"/api/workflows/{dubbed_job['job_id']}/studio",
+                json={"caption": "Dubbed caption", "visibility": "everyone"},
+                auth=self.auth,
+            )
+            self.assertEqual(dubbed_response.status_code, 200)
+            self.assertEqual(launch.call_args.kwargs["video_path"], dubbed.resolve())
+
+    def test_publish_routes_reject_media_outside_library(self):
+        library = Path(self.temporary.name) / "library"
+        library.mkdir()
+        outside = Path(self.temporary.name) / "outside.mp4"
+        outside.write_bytes(b"video")
+        job = self._ready_job(outside)
+
+        with patch.object(app_module, "default_library_root", return_value=library):
+            package = self.client.get(
+                f"/api/workflows/{job['job_id']}/publish-package", auth=self.auth
+            )
+            download = self.client.get(
+                f"/api/workflows/{job['job_id']}/download", auth=self.auth
+            )
+
+        self.assertEqual(package.status_code, 404)
+        self.assertEqual(download.status_code, 404)
+
+    def test_mobile_download_is_an_attachment(self):
+        library = Path(self.temporary.name) / "library"
+        library.mkdir()
+        media = library / "source.mp4"
+        media.write_bytes(b"video")
+        job = self._ready_job(media)
+
+        with patch.object(app_module, "default_library_root", return_value=library):
+            response = self.client.get(
+                f"/api/workflows/{job['job_id']}/download", auth=self.auth
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("attachment", response.headers["content-disposition"])
+        self.assertEqual(response.content, b"video")
+
+    def test_studio_script_supports_mobile_share_and_desktop_handoff(self):
+        script = app_module.STUDIO_JS.read_text(encoding="utf-8")
+
+        self.assertIn("navigator.share", script)
+        self.assertIn("navigator.canShare", script)
+        self.assertIn("/publish-package", script)
+        self.assertIn("/studio`,", script)
+        self.assertIn("clipboard.writeText", script)
+
 
 if __name__ == "__main__":
     unittest.main()

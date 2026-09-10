@@ -123,6 +123,111 @@
     return block;
   }
 
+  function publishControls(job, packageValue) {
+    const panel = document.createElement("section");
+    panel.className = "publish-panel";
+    const heading = document.createElement("label");
+    heading.textContent = "发布到 TikTok";
+    const preview = document.createElement("video");
+    preview.controls = true;
+    preview.preload = "metadata";
+    preview.src = packageValue.media_url;
+    const caption = document.createElement("textarea");
+    caption.rows = 5;
+    caption.value = packageValue.caption || "";
+    caption.setAttribute("aria-label", "TikTok 英文发布文案");
+
+    const music = packageValue.music_recommendations?.[0] || {};
+    const musicNote = document.createElement("p");
+    musicNote.className = "publish-music";
+    musicNote.textContent = music.title
+      ? `推荐音乐：${music.title}${music.artist ? ` — ${music.artist}` : ""}`
+      : "保留当前视频声音";
+
+    const actions = document.createElement("div");
+    actions.className = "publish-actions";
+    const publish = makeButton(
+      window.matchMedia("(max-width: 760px)").matches ? "发送到 TikTok" : "在 TikTok Studio 发布",
+      () => handoff(job, packageValue, caption.value, publish)
+    );
+    publish.className = "publish-primary";
+    const download = document.createElement("a");
+    download.href = packageValue.media_url;
+    download.download = packageValue.download_filename;
+    download.textContent = "下载视频";
+    const copy = makeButton("复制文案", async () => {
+      await navigator.clipboard.writeText(caption.value);
+      copy.textContent = "已复制";
+    });
+    actions.append(publish, download, copy);
+    const result = document.createElement("p");
+    result.className = "publish-result";
+    panel.append(heading, preview, caption, musicNote, actions, result);
+    return panel;
+  }
+
+  async function shareOnMobile(packageValue, caption, result) {
+    const response = await fetch(packageValue.media_url, { credentials: "same-origin" });
+    if (!response.ok) throw new Error(`视频下载失败：${response.status}`);
+    const blob = await response.blob();
+    const file = new File([blob], packageValue.download_filename, { type: blob.type || "video/mp4" });
+    const shareData = { files: [file], text: caption, title: "发布到 TikTok" };
+    if (navigator.share && navigator.canShare?.(shareData)) {
+      await navigator.share(shareData);
+      result.textContent = "已打开手机分享菜单，请选择 TikTok。";
+      return;
+    }
+    const link = document.createElement("a");
+    link.href = packageValue.media_url;
+    link.download = packageValue.download_filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    await navigator.clipboard.writeText(caption);
+    result.textContent = "视频已下载、文案已复制。现在打开 TikTok 上传即可。";
+  }
+
+  async function handoff(job, packageValue, caption, button) {
+    const panel = button.closest(".publish-panel");
+    const result = $(".publish-result", panel);
+    button.disabled = true;
+    result.textContent = "正在准备发布……";
+    try {
+      const mobile = window.matchMedia("(max-width: 760px)").matches || navigator.maxTouchPoints > 1;
+      if (mobile) {
+        await shareOnMobile(packageValue, caption, result);
+      } else {
+        const music = packageValue.music_recommendations?.[0] || {};
+        const response = await api(`/api/workflows/${encodeURIComponent(job.job_id)}/studio`, {
+          method: "POST",
+          body: JSON.stringify({
+            caption,
+            visibility: "everyone",
+            music_query: music.tiktok_search_query || "",
+            music_title: music.title || "",
+            music_artist: music.artist || ""
+          })
+        });
+        result.textContent = response.message || "TikTok Studio 已打开，请确认后发布。";
+      }
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function loadPublishControls(job, body) {
+    const loading = detailBlock("发布准备", "正在读取视频……");
+    body.append(loading);
+    try {
+      const response = await api(`/api/workflows/${encodeURIComponent(job.job_id)}/publish-package`);
+      loading.replaceWith(publishControls(job, response.package));
+    } catch (error) {
+      loading.replaceWith(detailBlock("发布准备失败", error.message));
+    }
+  }
+
   function openJob(job) {
     const result = job.result || {};
     $("#drawerTitle").textContent = taskTitle(job);
@@ -137,6 +242,7 @@
       body.append(detailBlock("热点音乐建议", result.music_recommendations.map(song => `${song.title || ""} — ${song.artist || ""}`).join("\n")));
     }
     drawer.showModal();
+    if (["ready", "completed"].includes(job.status)) loadPublishControls(job, body);
   }
 
   async function createWorkflow() {

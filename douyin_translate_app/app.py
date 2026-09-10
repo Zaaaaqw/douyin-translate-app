@@ -2048,6 +2048,87 @@ def cancel_workflow(job_id: str) -> dict[str, Any]:
     return {"job": job}
 
 
+def _workflow_publish_media(
+    job_id: str,
+) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    job = _workflow_or_404(job_id)
+    if job["status"] not in {"ready", "completed"}:
+        raise HTTPException(status_code=409, detail="视频仍在处理中")
+    result = job.get("result") or {}
+    path_value = str(result.get("media_path") or "").strip()
+    if not path_value:
+        raise HTTPException(status_code=404, detail="任务没有可发布的视频")
+    path = Path(path_value).resolve()
+    root = default_library_root().resolve()
+    if root not in path.parents or not path.is_file():
+        raise HTTPException(status_code=404, detail="发布视频不在当前素材目录内")
+    return job, result, path
+
+
+def _workflow_download_filename(result: dict[str, Any], path: Path) -> str:
+    video_id = re.sub(r"[^A-Za-z0-9_-]", "", str(result.get("video_id") or "video")) or "video"
+    suffix = "en" if result.get("media_kind") == "dubbed" else "original"
+    extension = path.suffix.lower() if path.suffix.lower() in {".mp4", ".mov"} else ".mp4"
+    return f"{video_id}_{suffix}{extension}"
+
+
+@app.get("/api/workflows/{job_id}/publish-package")
+def workflow_publish_package(job_id: str) -> dict[str, Any]:
+    _, result, path = _workflow_publish_media(job_id)
+    package = {
+        "video_id": str(result.get("video_id") or ""),
+        "caption": str(result.get("caption") or ""),
+        "media_kind": str(result.get("media_kind") or "original"),
+        "media_url": f"/api/workflows/{quote(job_id, safe='')}/download",
+        "download_filename": _workflow_download_filename(result, path),
+        "music_recommendations": list(result.get("music_recommendations") or [])[:3],
+    }
+    return {"package": package}
+
+
+@app.get("/api/workflows/{job_id}/download")
+def workflow_download(job_id: str) -> FileResponse:
+    _, result, path = _workflow_publish_media(job_id)
+    return FileResponse(
+        path,
+        media_type="video/mp4" if path.suffix.lower() == ".mp4" else None,
+        filename=_workflow_download_filename(result, path),
+        content_disposition_type="attachment",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.post("/api/workflows/{job_id}/studio")
+def workflow_studio(job_id: str, request: TikTokStudioRequest) -> dict[str, Any]:
+    job, result, path = _workflow_publish_media(job_id)
+    caption = request.caption.strip() or str(result.get("caption") or "").strip()
+    if utf16_length(caption) > 2200:
+        raise HTTPException(status_code=400, detail="TikTok 文案超过 2200 个 UTF-16 字符")
+    suggestions = list(result.get("music_recommendations") or [])
+    first = suggestions[0] if suggestions and isinstance(suggestions[0], dict) else {}
+    music_query = request.music_query.strip() or str(
+        first.get("tiktok_search_query") or ""
+    ).strip()
+    music_title = request.music_title.strip() or str(first.get("title") or "").strip()
+    music_artist = request.music_artist.strip() or str(first.get("artist") or "").strip()
+    try:
+        studio_job_value = launch_studio_assist(
+            video_id=str(result.get("video_id") or job.get("video_id") or ""),
+            video_path=path,
+            caption=caption,
+            visibility=request.visibility,
+            music_query=music_query,
+            music_title=music_title,
+            music_artist=music_artist,
+        )
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return {
+        "job": studio_job_value,
+        "message": "已打开 TikTok Studio，视频和文案正在自动填入，请确认后发布。",
+    }
+
+
 if __name__ == "__main__":
     import uvicorn
 
