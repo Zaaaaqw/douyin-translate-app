@@ -11,6 +11,10 @@ class NoSpeechDetected(RuntimeError):
     """Signals that smart processing should preserve the original audio."""
 
 
+class _WorkflowCancelled(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class WorkflowServices:
     capture: Callable[[str], Any]
@@ -39,6 +43,12 @@ def _path_value(source: Any, *names: str) -> str:
     return str(value or "")
 
 
+def _ensure_active(store: WorkflowJobStore, job_id: str) -> None:
+    current = store.get(job_id)
+    if current is not None and current["status"] == "cancelled":
+        raise _WorkflowCancelled(job_id)
+
+
 def run_workflow(
     store: WorkflowJobStore,
     job_id: str,
@@ -47,6 +57,8 @@ def run_workflow(
     job = store.get(job_id)
     if job is None:
         raise KeyError(job_id)
+    if job["status"] == "cancelled":
+        return {}
     mode = job["mode"]
     if mode not in {"smart", "original", "trending"}:
         raise ValueError(f"不支持的处理模式: {mode}")
@@ -62,6 +74,7 @@ def run_workflow(
             error="",
         )
         capture = services.capture(job["share_text"])
+        _ensure_active(store, job_id)
         video_id = str(_value(capture, "video_id", default="") or "")
         if not video_id:
             raise RuntimeError("抓取结果缺少视频 ID")
@@ -87,6 +100,7 @@ def run_workflow(
                 message="正在翻译发布文案",
             )
             translated = services.translate_caption(video_id)
+            _ensure_active(store, job_id)
             store.update(job_id, progress=60, message="英文发布文案已生成")
         else:
             stage = "speech"
@@ -98,6 +112,7 @@ def run_workflow(
             )
             try:
                 speech = services.translate_speech(video_id)
+                _ensure_active(store, job_id)
                 speech_detected = bool(
                     _value(speech, "speech_detected", default=True)
                 )
@@ -113,6 +128,7 @@ def run_workflow(
                     message="未检测到口播，正在翻译发布文案",
                 )
                 translated = services.translate_caption(video_id)
+                _ensure_active(store, job_id)
                 store.update(job_id, progress=60, message="已自动保留原声")
             else:
                 stage = "dub"
@@ -123,6 +139,7 @@ def run_workflow(
                     message="正在生成英文配音字幕成片",
                 )
                 rendered = services.dub(video_id)
+                _ensure_active(store, job_id)
                 effective_mode = "dubbed"
                 store.update(job_id, progress=95, message="英文成片已生成")
 
@@ -134,6 +151,7 @@ def run_workflow(
             message="正在准备发布信息",
         )
         item = services.get_item(video_id)
+        _ensure_active(store, job_id)
 
         if effective_mode == "dubbed":
             media_path = _path_value(rendered, "media_path", "video_path", "dubbed_video_path")
@@ -156,6 +174,7 @@ def run_workflow(
         recommendations: list[dict[str, Any]] = []
         if mode == "trending" and services.recommend_music is not None:
             recommendations = list(services.recommend_music(item) or [])[:3]
+            _ensure_active(store, job_id)
 
         result = {
             "video_id": video_id,
@@ -176,6 +195,8 @@ def run_workflow(
             result=result,
         )
         return result
+    except _WorkflowCancelled:
+        return {}
     except Exception as exc:
         store.update(
             job_id,

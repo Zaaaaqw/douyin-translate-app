@@ -10,9 +10,10 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
@@ -39,6 +40,7 @@ from .content_store import (
     set_library_root,
 )
 from .douyin_capture import capture_douyin_video
+from .job_store import WorkflowJobStore
 from .tiktok_client import (
     TikTokAPIError,
     active_tokens,
@@ -72,6 +74,7 @@ from .us_music import (
     search_us_hot_songs,
 )
 from .video_dubber import create_dubbed_video, probe_video_duration, video_pipeline_health
+from .workflow import NoSpeechDetected, WorkflowServices, run_workflow
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -101,6 +104,11 @@ DEFAULT_TRANSLATE_WORKERS = max(1, min(6, int(os.getenv("TRANSLATE_WORKERS", "3"
 TRANSLATION_JOBS_LOCK = threading.RLock()
 TRANSLATION_JOBS: dict[str, dict[str, Any]] = {}
 app = FastAPI(title="丽湖视频工作室", version="1.9.3")
+WORKFLOW_DB_PATH = Path(
+    os.getenv("WORKFLOW_DB_PATH") or (APP_DIR.parent / "workflow_jobs.sqlite3")
+)
+WORKFLOW_STORE = WorkflowJobStore(WORKFLOW_DB_PATH)
+WORKFLOW_STORE.mark_running_interrupted()
 
 
 def _invalidate_library_cache() -> None:
@@ -232,6 +240,11 @@ class CaptureRequest(BaseModel):
     force: bool = False
     strategy: str = Field(default="balanced", pattern="^(fast|balanced|browser)$")
     download_workers: int = Field(default=4, ge=1, le=8)
+
+
+class CreateWorkflowRequest(BaseModel):
+    share_text: str = Field(min_length=1, max_length=10000)
+    mode: Literal["smart", "original", "trending"] = "smart"
 
 
 class TikTokPublishRequest(BaseModel):
@@ -1841,6 +1854,184 @@ def dubbed_media(video_id: str) -> FileResponse:
         headers={"Cache-Control": "private, max-age=86400"},
         content_disposition_type="inline",
     )
+
+
+def _workflow_capture(share_text: str) -> dict[str, Any]:
+    with CAPTURE_LOCK:
+        result = capture_douyin_video(
+            share_text,
+            root=default_library_root(),
+            force=False,
+            strategy="balanced",
+            download_workers=4,
+        )
+    _invalidate_library_cache()
+    return result.as_dict()
+
+
+def _no_speech_detail(detail: Any) -> bool:
+    text = str(detail or "").lower()
+    return any(
+        marker in text
+        for marker in ("未检测到", "没有清晰口播", "no speech", "speech segments")
+    )
+
+
+def _workflow_translate_speech(video_id: str) -> dict[str, Any]:
+    try:
+        result = _translate_one(video_id, force=False, asr_model="auto")
+    except HTTPException as exc:
+        if exc.status_code == 400 and _no_speech_detail(exc.detail):
+            raise NoSpeechDetected(str(exc.detail)) from exc
+        raise RuntimeError(str(exc.detail)) from exc
+    return {**result, "speech_detected": True}
+
+
+def _workflow_translate_caption(video_id: str) -> dict[str, Any]:
+    item = _library_item(video_id)
+    if not item:
+        raise RuntimeError(f"未找到视频 {video_id}")
+    if not str(item.caption_zh or "").strip():
+        raise RuntimeError("这条视频没有可翻译的发布文案")
+    translated = translate_item(replace(item, transcript_zh=""))
+    save_translation(item, translated)
+    _invalidate_library_cache()
+    return {
+        "caption": str(translated.get("tiktok_caption") or translated.get("caption_en") or ""),
+        "translation": translated,
+    }
+
+
+def _workflow_dub(video_id: str) -> dict[str, Any]:
+    result = _dub_one(video_id, DubRequest())
+    manifest = result.get("manifest") or {}
+    item = result.get("item") or {}
+    path = str(
+        manifest.get("output_video")
+        or item.get("dubbed_video_path")
+        or ""
+    )
+    return {"media_path": path, "manifest": manifest}
+
+
+def _workflow_get_item(video_id: str) -> dict[str, Any]:
+    item = _library_item(video_id, force=True)
+    if not item:
+        raise RuntimeError(f"未找到视频 {video_id}")
+    value = item.public_dict()
+    translation = value.get("translation") or {}
+    value["caption_en"] = str(
+        translation.get("tiktok_caption")
+        or translation.get("caption_en")
+        or ""
+    )
+    return value
+
+
+def _workflow_recommend_music(item: Any) -> list[dict[str, Any]]:
+    value = item if isinstance(item, dict) else {}
+    translation = value.get("translation") or {}
+    content_text = "\n".join(
+        str(part).strip()
+        for part in (
+            value.get("caption_zh"),
+            value.get("transcript_zh"),
+            translation.get("caption_en"),
+            translation.get("transcript_en"),
+        )
+        if str(part or "").strip()
+    )
+    chart = load_us_hot_songs(refresh=False)
+    songs = list(chart.get("songs") or [])
+    recommendations, _ = recommend_us_hot_songs(content_text, songs, limit=3)
+    return recommendations
+
+
+def _workflow_services() -> WorkflowServices:
+    return WorkflowServices(
+        capture=_workflow_capture,
+        translate_speech=_workflow_translate_speech,
+        translate_caption=_workflow_translate_caption,
+        dub=_workflow_dub,
+        get_item=_workflow_get_item,
+        recommend_music=_workflow_recommend_music,
+    )
+
+
+def _run_workflow_job(job_id: str) -> None:
+    try:
+        run_workflow(WORKFLOW_STORE, job_id, _workflow_services())
+    except Exception:
+        # run_workflow has already persisted the stage and error for the UI.
+        pass
+
+
+def _start_workflow_thread(job_id: str) -> None:
+    threading.Thread(
+        target=_run_workflow_job,
+        args=(job_id,),
+        name=f"workflow-{job_id[:8]}",
+        daemon=True,
+    ).start()
+
+
+def _workflow_or_404(job_id: str) -> dict[str, Any]:
+    job = WORKFLOW_STORE.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="工作流任务不存在")
+    return job
+
+
+@app.post("/api/workflows")
+def create_workflow(request: CreateWorkflowRequest) -> dict[str, Any]:
+    job = WORKFLOW_STORE.create(request.share_text.strip(), request.mode)
+    _start_workflow_thread(job["job_id"])
+    return {"job": job}
+
+
+@app.get("/api/workflows")
+def list_workflows(limit: int = 100) -> dict[str, Any]:
+    jobs = WORKFLOW_STORE.list(limit=max(1, min(200, int(limit))))
+    return {"jobs": jobs, "count": len(jobs)}
+
+
+@app.get("/api/workflows/{job_id}")
+def workflow_detail(job_id: str) -> dict[str, Any]:
+    return {"job": _workflow_or_404(job_id)}
+
+
+@app.post("/api/workflows/{job_id}/retry")
+def retry_workflow(job_id: str) -> dict[str, Any]:
+    job = _workflow_or_404(job_id)
+    if job["status"] in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="任务仍在处理中")
+    job = WORKFLOW_STORE.update(
+        job_id,
+        status="queued",
+        stage="capture",
+        progress=0,
+        message="任务已重新进入队列",
+        error="",
+        video_id=None,
+        result={},
+    )
+    _start_workflow_thread(job_id)
+    return {"job": job}
+
+
+@app.post("/api/workflows/{job_id}/cancel")
+def cancel_workflow(job_id: str) -> dict[str, Any]:
+    job = _workflow_or_404(job_id)
+    if job["status"] not in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="该任务已结束")
+    job = WORKFLOW_STORE.update(
+        job_id,
+        status="cancelled",
+        stage="cancelled",
+        message="任务已取消",
+        error="",
+    )
+    return {"job": job}
 
 
 if __name__ == "__main__":
