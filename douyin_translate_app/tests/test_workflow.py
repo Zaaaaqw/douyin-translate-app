@@ -1,4 +1,5 @@
 import unittest
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -481,6 +482,72 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertIn("/publish-package", script)
         self.assertIn("/studio`,", script)
         self.assertIn("clipboard.writeText", script)
+
+    def test_runtime_verifier_rejects_duplicate_origin_dry_run(self):
+        verifier = app_module.APP_DIR.parent / "deployment" / "verify-one-click-workflow.ps1"
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(verifier),
+                "-DryRun",
+                "-SimulatedOriginListeners",
+                "2",
+                "-SimulatedEnabledOriginTasks",
+                "1",
+                "-SimulatedTunnelConnectors",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("DUPLICATE_ORIGIN", result.stdout + result.stderr)
+
+    def test_runtime_verifier_accepts_single_instance_dry_run(self):
+        verifier = app_module.APP_DIR.parent / "deployment" / "verify-one-click-workflow.ps1"
+        result = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(verifier),
+                "-DryRun",
+                "-SimulatedOriginListeners",
+                "1",
+                "-SimulatedEnabledOriginTasks",
+                "1",
+                "-SimulatedTunnelConnectors",
+                "1",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SINGLE_INSTANCE=OK", result.stdout)
+
+    def test_startup_scripts_are_listener_aware(self):
+        root = app_module.APP_DIR.parent
+        start_script = (root / "start-workbench.cmd").read_text(encoding="utf-8")
+        origin_script = (root / "deployment" / "cloudflare" / "run-lihu-origin.ps1").read_text(encoding="utf-8")
+        watchdog = (root / "deployment" / "cloudflare" / "origin-watchdog.ps1").read_text(encoding="utf-8")
+
+        self.assertIn("Get-NetTCPConnection", start_script)
+        self.assertIn("Get-NetTCPConnection", origin_script)
+        self.assertIn("Win32_Process", origin_script)
+        self.assertIn("Start-ScheduledTask", watchdog)
+        self.assertIn("Registered tunnel connector count", watchdog)
 
 
 if __name__ == "__main__":

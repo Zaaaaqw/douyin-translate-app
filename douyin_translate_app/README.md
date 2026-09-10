@@ -132,3 +132,30 @@ TikTok 的视频 Direct Post API不包含原生曲库选曲字段；若要添加
 - 浏览器解析会依次尝试多个媒体候选，随后自动切换公共原画解析通道。
 - 缓存素材会在复用前校验；发现仅含音轨时，成片流程会自动重新抓取。
 - 公共解析请求增加三次短间隔重试，降低临时网络复位造成的失败。
+# 一键 TikTok 工作流
+
+新版 `/studio` 只保留一个核心流程：粘贴抖音链接，选择处理方式，然后等待任务进入“待发布”。
+
+- **智能处理**：识别中文口播；有口播时生成英文配音和英文字幕，无口播时保留原视频音乐并只翻译发布文案。
+- **保留原声**：跳过语音识别与配音，保留原视频声音，只生成英文 TikTok 文案。
+- **热点音乐**：在智能处理结果上推荐最多三首美国区热门歌曲，并将第一首带入 TikTok Studio 搜索。
+
+桌面端点击“在 TikTok Studio 发布”会打开可见 Edge 并填入视频、文案和音乐搜索词；手机端优先调用系统分享菜单，设备不支持文件分享时会下载视频并复制文案。旧工作台临时保留在 `/studio/legacy`。
+
+## 运行与验收
+
+双击根目录 `start-workbench.cmd`。启动器会先检查 8765 端口：健康工作台已运行时只打开页面；其他程序占用端口时停止启动并显示 PID，避免产生第二个源站。
+
+Cloudflare 持久运行使用：
+
+- `deployment/cloudflare/run-lihu-origin.ps1`：命名互斥锁 + 监听进程核验；
+- `deployment/cloudflare/origin-watchdog.ps1`：一次性恢复源站和 Tunnel，不盲目叠加进程；
+- `deployment/cloudflare/ensure-lihu-origin.ps1`：兼容现有计划任务的入口。
+
+完整验收（以 PowerShell 运行）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File deployment\verify-one-click-workflow.ps1
+```
+
+验收脚本检查：8765 单监听者、单源站计划任务、单 Tunnel 连接器、本地健康、管理页面鉴权、SQLite 跨进程持久化、前端 JavaScript 语法和完整 Python 回归测试。

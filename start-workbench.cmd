@@ -32,7 +32,13 @@ if /i "%~1"=="--check" (
 )
 
 cd /d "%PROJECT_ROOT%"
-powershell -NoProfile -Command "try { $r=Invoke-WebRequest 'http://127.0.0.1:8765/healthz' -UseBasicParsing -TimeoutSec 2; if($r.StatusCode -eq 200){exit 0} } catch {}; exit 1" >nul 2>&1
+powershell -NoProfile -Command "$listeners=@(Get-NetTCPConnection -LocalPort 8765 -State Listen -ErrorAction SilentlyContinue); if($listeners.Count -eq 0){exit 1}; try{$r=Invoke-WebRequest 'http://127.0.0.1:8765/healthz' -UseBasicParsing -TimeoutSec 3;if($r.StatusCode -eq 200){exit 0}}catch{}; $owners=($listeners.OwningProcess|Sort-Object -Unique)-join ','; Write-Host ('Port 8765 is occupied by an unhealthy process. PID=' + $owners); exit 2"
+if errorlevel 2 (
+  echo Workbench did not start because port 8765 already has an unhealthy listener.
+  echo Close the process shown above, then run this file again.
+  pause
+  exit /b 2
+)
 if not errorlevel 1 (
   echo Workbench is already running. Opening the browser...
   echo Username: admin
@@ -42,7 +48,7 @@ if not errorlevel 1 (
 )
 
 echo ====================================================
-echo  Lihu Video Workbench v1.5.1
+echo  Lihu Video Workbench v1.9.3
 echo  URL: http://127.0.0.1:8765/studio
 echo  Username: admin
 echo  Password: %STUDIO_ADMIN_PASSWORD%
