@@ -342,6 +342,33 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertEqual(result["caption"], translated["tiktok_caption"])
         save.assert_called_once_with(item, translated)
 
+    def test_new_studio_exposes_one_primary_start_action(self):
+        html = app_module.STUDIO_V2_HTML.read_text(encoding="utf-8")
+
+        self.assertEqual(html.count('id="startWorkflow"'), 1)
+        self.assertIn('value="smart"', html)
+        self.assertIn('value="original"', html)
+        self.assertIn('value="trending"', html)
+        self.assertNotIn("SELF_ONLY", html)
+        self.assertNotIn("download_workers", html)
+        self.assertIn("/api/workflows", app_module.STUDIO_JS.read_text(encoding="utf-8"))
+
+    def test_mobile_css_has_single_column_breakpoint(self):
+        css = app_module.STUDIO_CSS.read_text(encoding="utf-8")
+
+        self.assertIn("@media (max-width: 760px)", css)
+        self.assertIn("position: sticky", css)
+        self.assertIn("grid-template-columns: 1fr", css)
+
+    def test_new_and_legacy_studio_routes_are_both_available(self):
+        modern = self.client.get("/studio", auth=self.auth)
+        legacy = self.client.get("/studio/legacy", auth=self.auth)
+
+        self.assertEqual(modern.status_code, 200)
+        self.assertIn("一键完成", modern.text)
+        self.assertEqual(legacy.status_code, 200)
+        self.assertIn('id="captureVideo"', legacy.text)
+
 
 if __name__ == "__main__":
     unittest.main()

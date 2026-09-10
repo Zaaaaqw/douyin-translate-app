@@ -18,6 +18,7 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import requests
 
@@ -79,6 +80,10 @@ from .workflow import NoSpeechDetected, WorkflowServices, run_workflow
 
 APP_DIR = Path(__file__).resolve().parent
 INDEX_HTML = APP_DIR / "templates" / "index.html"
+STUDIO_V2_HTML = APP_DIR / "templates" / "studio_v2.html"
+STATIC_DIR = APP_DIR / "static"
+STUDIO_CSS = STATIC_DIR / "studio.css"
+STUDIO_JS = STATIC_DIR / "studio.js"
 LANDING_HTML = APP_DIR / "templates" / "landing.html"
 PRIVACY_HTML = APP_DIR / "templates" / "privacy.html"
 TERMS_HTML = APP_DIR / "templates" / "terms.html"
@@ -104,6 +109,7 @@ DEFAULT_TRANSLATE_WORKERS = max(1, min(6, int(os.getenv("TRANSLATE_WORKERS", "3"
 TRANSLATION_JOBS_LOCK = threading.RLock()
 TRANSLATION_JOBS: dict[str, dict[str, Any]] = {}
 app = FastAPI(title="丽湖视频工作室", version="1.9.3")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 WORKFLOW_DB_PATH = Path(
     os.getenv("WORKFLOW_DB_PATH") or (APP_DIR.parent / "workflow_jobs.sqlite3")
 )
@@ -162,7 +168,7 @@ def _admin_credentials() -> tuple[str, str]:
 async def protect_studio(request: Request, call_next):
     path = request.url.path
     public_callback = path == "/api/tiktok/oauth/callback"
-    if public_callback or not (path == "/studio" or path.startswith("/api/")):
+    if public_callback or not (path.startswith("/studio") or path.startswith("/api/")):
         return await call_next(request)
 
     expected_user, expected_password = _admin_credentials()
@@ -713,6 +719,14 @@ def index() -> HTMLResponse:
 
 @app.get("/studio", response_class=HTMLResponse)
 def studio() -> HTMLResponse:
+    return HTMLResponse(
+        STUDIO_V2_HTML.read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/studio/legacy", response_class=HTMLResponse)
+def legacy_studio() -> HTMLResponse:
     return HTMLResponse(
         INDEX_HTML.read_text(encoding="utf-8"),
         headers={"Cache-Control": "no-store"},
