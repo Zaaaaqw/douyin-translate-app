@@ -43,3 +43,6 @@ deployment/cloudflare/*password*.txt
 deployment/tiktok/
 deployment/tiktok_studio/
 
+
+workflow_jobs.sqlite3
+workflow_jobs.sqlite3-*
