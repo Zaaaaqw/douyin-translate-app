@@ -357,6 +357,8 @@ class WorkflowApiTests(unittest.TestCase):
     def test_mobile_css_has_single_column_breakpoint(self):
         css = app_module.STUDIO_CSS.read_text(encoding="utf-8")
 
+        self.assertIn("overflow-x: hidden", css)
+        self.assertIn("font-size: clamp(30px, 10vw, 40px)", css)
         self.assertIn("@media (max-width: 760px)", css)
         self.assertIn("position: sticky", css)
         self.assertIn("grid-template-columns: 1fr", css)

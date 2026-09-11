@@ -13,8 +13,8 @@
 }
 
 * { box-sizing: border-box; }
-html { min-width: 320px; background: var(--paper); }
-body { margin: 0; color: var(--ink); background: var(--paper); font: 15px/1.5 Inter, "PingFang SC", "Microsoft YaHei", sans-serif; }
+html { min-width: 320px; overflow-x: hidden; background: var(--paper); }
+body { max-width: 100%; margin: 0; overflow-x: hidden; color: var(--ink); background: var(--paper); font: 15px/1.5 Inter, "PingFang SC", "Microsoft YaHei", sans-serif; }
 button, textarea, input { font: inherit; }
 button { color: inherit; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
@@ -124,7 +124,7 @@ button { color: inherit; }
   .legacy-link { font-size: 11px; }
   .shell { width: 100%; padding: 34px 14px 110px; }
   .hero { display: block; padding: 0 4px; }
-  .hero h1 { font-size: 40px; }
+  .hero h1 { max-width: 100%; font-size: clamp(30px, 10vw, 40px); overflow-wrap: anywhere; }
   .hero p { font-size: 13px; }
   .hero-status { margin-top: 18px; }
   .composer, .tasks { border-radius: 18px; }
