@@ -1203,8 +1203,14 @@ def tiktok_creator_info() -> dict[str, Any]:
     return {"creator": creator}
 
 
-@app.post("/api/tiktok/publish/{video_id}")
-def tiktok_publish(video_id: str, request: TikTokPublishRequest) -> dict[str, Any]:
+def _publish_tiktok_media(
+    item: Any,
+    path: Path,
+    request: TikTokPublishRequest,
+    *,
+    video_id: str,
+    pull_media_url_factory: Any = None,
+) -> dict[str, Any]:
     if not request.ownership_confirmed or not request.publish_consent:
         raise HTTPException(status_code=400, detail="请确认内容权利并明确同意发布")
     if not request.music_usage_confirmed:
@@ -1220,7 +1226,6 @@ def tiktok_publish(video_id: str, request: TikTokPublishRequest) -> dict[str, An
         raise HTTPException(status_code=400, detail="品牌合作内容的可见范围不可设为仅自己")
     if utf16_length(request.title) > 2200:
         raise HTTPException(status_code=400, detail="TikTok 文案超过 2200 个 UTF-16 字符")
-    item, path = _resolve_dubbed_video(video_id)
     try:
         path, bgm_info = _prepare_bgm_video(
             item,
@@ -1273,10 +1278,14 @@ def tiktok_publish(video_id: str, request: TikTokPublishRequest) -> dict[str, An
             if config.transfer_mode == "PULL_FROM_URL":
                 initialized = initialize_direct_post_from_url(
                     access_token,
-                    video_url=_signed_tiktok_media_url(
-                        config,
-                        video_id,
-                        variant=str(bgm_info.get("variant") or ""),
+                    video_url=(
+                        pull_media_url_factory(str(bgm_info.get("variant") or ""))
+                        if pull_media_url_factory
+                        else _signed_tiktok_media_url(
+                            config,
+                            video_id,
+                            variant=str(bgm_info.get("variant") or ""),
+                        )
                     ),
                     **post_kwargs,
                 )
@@ -1347,6 +1356,12 @@ def tiktok_publish(video_id: str, request: TikTokPublishRequest) -> dict[str, An
             raise _tiktok_error(exc) from exc
     return {"job": job, "creator": creator}
 
+
+
+@app.post("/api/tiktok/publish/{video_id}")
+def tiktok_publish(video_id: str, request: TikTokPublishRequest) -> dict[str, Any]:
+    item, path = _resolve_dubbed_video(video_id)
+    return _publish_tiktok_media(item, path, request, video_id=video_id)
 
 def _save_sandbox_auto_publish_job(video_id: str, updates: dict[str, Any]) -> dict[str, Any]:
     with SANDBOX_AUTO_PUBLISH_JOBS_LOCK:
@@ -2070,6 +2085,156 @@ def _workflow_download_filename(result: dict[str, Any], path: Path) -> str:
     suffix = "en" if result.get("media_kind") == "dubbed" else "original"
     extension = path.suffix.lower() if path.suffix.lower() in {".mp4", ".mov"} else ".mp4"
     return f"{video_id}_{suffix}{extension}"
+
+
+
+def _signed_workflow_media_url(
+    config: TikTokConfig,
+    job_id: str,
+    *,
+    lifetime_seconds: int = 21_600,
+    variant: str = "",
+) -> str:
+    if not config.media_base_url.lower().startswith("https://"):
+        raise TikTokAPIError("TikTok 媒体基础地址必须使用 HTTPS")
+    if not config.media_signing_secret:
+        raise TikTokAPIError("TikTok 媒体签名密钥尚未配置")
+    expires = int(time.time()) + lifetime_seconds
+    signature = _tiktok_media_signature(
+        f"workflow:{job_id}", expires, config.media_signing_secret, variant=variant
+    )
+    base = config.media_base_url.rsplit("/", 1)[0]
+    url = (
+        f"{base}/tiktok-workflow-media/{quote(job_id, safe='')}.mp4"
+        f"?expires={expires}&signature={signature}"
+    )
+    if variant:
+        url += f"&variant={quote(variant, safe='')}"
+    return url
+
+
+@app.get("/tiktok-workflow-media/{job_id}.mp4", include_in_schema=False)
+def tiktok_workflow_public_media(
+    job_id: str,
+    expires: int,
+    signature: str,
+    variant: str = "",
+) -> FileResponse:
+    config = TikTokConfig.load()
+    now = int(time.time())
+    if not config.media_signing_secret or expires < now or expires > now + 86_400:
+        raise HTTPException(status_code=403, detail="TikTok 媒体链接已失效")
+    expected = _tiktok_media_signature(
+        f"workflow:{job_id}", expires, config.media_signing_secret, variant=variant
+    )
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(status_code=403, detail="TikTok 媒体签名无效")
+    _, _, media_path = _workflow_publish_media(job_id)
+    if variant:
+        try:
+            media_path = resolve_mixed_variant(media_path, variant)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return FileResponse(media_path, media_type="video/mp4")
+
+
+def _run_workflow_direct_publish(job_id: str, request: TikTokPublishRequest) -> None:
+    try:
+        job, result, media_path = _workflow_publish_media(job_id)
+        video_id = str(result.get("video_id") or job.get("video_id") or "").strip()
+        item = _library_item(video_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="发布素材已不在当前视频目录中")
+        _publish_tiktok_media(
+            item,
+            media_path,
+            request,
+            video_id=video_id,
+            pull_media_url_factory=lambda variant: _signed_workflow_media_url(
+                _tiktok_config(), job_id, variant=variant
+            ),
+        )
+    except HTTPException as exc:
+        current = WORKFLOW_STORE.get(job_id) or {}
+        video_id = str(current.get("video_id") or "").strip()
+        if video_id:
+            detail = exc.detail
+            if isinstance(detail, dict):
+                detail = detail.get("message") or str(detail)
+            save_publish_job(
+                video_id,
+                {
+                    "status": "FAILED",
+                    "fail_reason": str(detail),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+    except Exception as exc:
+        current = WORKFLOW_STORE.get(job_id) or {}
+        video_id = str(current.get("video_id") or "").strip()
+        if video_id:
+            save_publish_job(
+                video_id,
+                {
+                    "status": "FAILED",
+                    "fail_reason": str(exc),
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+
+
+def _start_workflow_direct_publish(job_id: str, request: TikTokPublishRequest) -> None:
+    threading.Thread(
+        target=_run_workflow_direct_publish,
+        args=(job_id, request.model_copy(deep=True)),
+        name=f"workflow-publish-{job_id[:8]}",
+        daemon=True,
+    ).start()
+
+
+@app.post("/api/workflows/{job_id}/publish", status_code=202)
+def workflow_direct_publish(job_id: str, request: TikTokPublishRequest) -> dict[str, Any]:
+    job, result, media_path = _workflow_publish_media(job_id)
+    video_id = str(result.get("video_id") or job.get("video_id") or "").strip()
+    if not video_id:
+        raise HTTPException(status_code=404, detail="任务缺少可发布的视频编号")
+    current = load_publish_job(video_id)
+    if (
+        str(current.get("workflow_job_id") or "") == job_id
+        and str(current.get("status") or "").upper() in {
+            "QUEUED", "PROCESSING_UPLOAD", "PROCESSING_DOWNLOAD"
+        }
+    ):
+        return {"job": current, "message": "API 直发任务正在进行"}
+    queued = save_publish_job(
+        video_id,
+        {
+            "status": "QUEUED",
+            "workflow_job_id": job_id,
+            "publish_id": "",
+            "title": request.title.strip(),
+            "privacy_level": request.privacy_level,
+            "fail_reason": "",
+            "uploaded_bytes": 0,
+            "total_bytes": media_path.stat().st_size,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    _start_workflow_direct_publish(job_id, request)
+    return {"job": queued, "message": "API 直发已进入后台队列，可关闭页面"}
+
+
+@app.get("/api/workflows/{job_id}/publish-status")
+def workflow_direct_publish_status(job_id: str) -> dict[str, Any]:
+    job, result, _ = _workflow_publish_media(job_id)
+    video_id = str(result.get("video_id") or job.get("video_id") or "").strip()
+    current = load_publish_job(video_id)
+    if not current:
+        return {"job": {}, "message": "该任务还没有 API 直发记录"}
+    if not str(current.get("publish_id") or "").strip():
+        return {"job": current}
+    return tiktok_publish_status(video_id)
 
 
 @app.get("/api/workflows/{job_id}/publish-package")

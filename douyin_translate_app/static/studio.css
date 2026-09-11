@@ -114,6 +114,13 @@ button { color: inherit; }
 .publish-panel textarea { width: 100%; resize: vertical; border: 1px solid #4b504a; border-radius: 11px; padding: 12px; color: #fff; background: #292c27; outline: none; }
 .publish-panel textarea:focus { border-color: var(--lime); }
 .publish-music, .publish-result { color: #c7cbc3; font-size: 11px; }
+.direct-settings { margin-top: 12px; border: 1px solid #444941; border-radius: 12px; padding: 0 12px; background: #22251f; }
+.direct-settings summary { padding: 11px 0; cursor: pointer; font-size: 12px; font-weight: 850; }
+.direct-settings select { width: 100%; margin: 0 0 10px; border: 1px solid #50554e; border-radius: 9px; padding: 9px 10px; color: #fff; background: #30342e; }
+.publish-check { display: flex !important; align-items: flex-start; gap: 8px; margin: 9px 0 !important; color: #e4e7e1; font-size: 11px !important; font-weight: 500 !important; }
+.publish-check input { flex: none; margin-top: 2px; accent-color: var(--lime); }
+.publish-connection { margin: 0 0 10px; color: #c7cbc3; font-size: 11px; }
+.publish-connection a { color: var(--lime); }
 .publish-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 13px; }
 .publish-actions button, .publish-actions a { border: 1px solid #50554e; border-radius: 10px; padding: 10px 12px; color: #fff; background: #30342e; text-decoration: none; cursor: pointer; font-size: 11px; font-weight: 800; }
 .publish-actions .publish-primary { color: var(--ink); background: var(--lime); border-color: var(--lime); }

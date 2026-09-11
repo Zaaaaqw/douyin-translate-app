@@ -123,7 +123,28 @@
     return block;
   }
 
-  function publishControls(job, packageValue) {
+  function checkboxControl(labelText, checked = false) {
+    const label = document.createElement("label");
+    label.className = "publish-check";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = checked;
+    const text = document.createElement("span");
+    text.textContent = labelText;
+    label.append(input, text);
+    return { label, input };
+  }
+
+  function privacyLabel(value) {
+    return {
+      PUBLIC_TO_EVERYONE: "所有人可见",
+      MUTUAL_FOLLOW_FRIENDS: "互相关注好友",
+      FOLLOWER_OF_CREATOR: "关注者可见",
+      SELF_ONLY: "仅自己可见"
+    }[value] || value;
+  }
+
+  function publishControls(job, packageValue, creatorState = {}) {
     const panel = document.createElement("section");
     panel.className = "publish-panel";
     const heading = document.createElement("label");
@@ -141,16 +162,52 @@
     const musicNote = document.createElement("p");
     musicNote.className = "publish-music";
     musicNote.textContent = music.title
-      ? `推荐音乐：${music.title}${music.artist ? ` — ${music.artist}` : ""}`
-      : "保留当前视频声音";
+      ? `热点音乐建议：${music.title}${music.artist ? ` — ${music.artist}` : ""}（请使用 Studio 路径添加）`
+      : "API 直发将保留当前视频声音";
+
+    const settings = document.createElement("details");
+    settings.className = "direct-settings";
+    const summary = document.createElement("summary");
+    summary.textContent = "API 直发设置";
+    const creator = creatorState.creator || null;
+    const privacy = document.createElement("select");
+    privacy.setAttribute("aria-label", "TikTok 隐私范围");
+    const privacyOptions = creator?.privacy_level_options || [];
+    privacyOptions.forEach(value => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = privacyLabel(value);
+      privacy.append(option);
+    });
+    if (privacyOptions.includes("PUBLIC_TO_EVERYONE")) privacy.value = "PUBLIC_TO_EVERYONE";
+    const comment = checkboxControl("允许评论", creator ? !creator.comment_disabled : false);
+    comment.input.disabled = Boolean(creator?.comment_disabled);
+    const confirm = checkboxControl("我确认拥有内容发布权，并同意立即发布及音乐使用声明");
+    const connection = document.createElement("p");
+    connection.className = "publish-connection";
+    if (creator) {
+      connection.textContent = `已连接：${creator.creator_nickname || creator.display_name || "TikTok 账号"}`;
+    } else {
+      connection.textContent = creatorState.error || "TikTok API 授权待连接";
+      const reconnect = document.createElement("a");
+      reconnect.href = "/api/tiktok/oauth/start";
+      reconnect.textContent = "连接 TikTok";
+      connection.append(" · ", reconnect);
+    }
+    settings.append(summary, connection, privacy, comment.label, confirm.label);
 
     const actions = document.createElement("div");
     actions.className = "publish-actions";
-    const publish = makeButton(
-      window.matchMedia("(max-width: 760px)").matches ? "发送到 TikTok" : "在 TikTok Studio 发布",
-      () => handoff(job, packageValue, caption.value, publish)
+    const direct = makeButton(
+      "API 直发",
+      () => directPublish(job, packageValue, caption.value, privacy, comment.input, confirm.input, direct)
     );
-    publish.className = "publish-primary";
+    direct.className = "publish-primary";
+    direct.disabled = !creator || !privacyOptions.length;
+    const studio = makeButton(
+      window.matchMedia("(max-width: 760px)").matches ? "手机 TikTok 发布" : "Studio 添加音乐",
+      () => handoff(job, packageValue, caption.value, studio)
+    );
     const download = document.createElement("a");
     download.href = packageValue.media_url;
     download.download = packageValue.download_filename;
@@ -159,11 +216,70 @@
       await navigator.clipboard.writeText(caption.value);
       copy.textContent = "已复制";
     });
-    actions.append(publish, download, copy);
+    actions.append(direct, studio, download, copy);
     const result = document.createElement("p");
     result.className = "publish-result";
-    panel.append(heading, preview, caption, musicNote, actions, result);
+    panel.append(heading, preview, caption, musicNote, settings, actions, result);
     return panel;
+  }
+
+  async function waitForDirectPublish(job, result) {
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      await new Promise(resolve => window.setTimeout(resolve, 2000));
+      const response = await api(`/api/workflows/${encodeURIComponent(job.job_id)}/publish-status`);
+      const publishJob = response.job || {};
+      const status = String(publishJob.status || "").toUpperCase();
+      if (status === "FAILED") throw new Error(publishJob.fail_reason || "TikTok 发布失败");
+      if (["PUBLISH_COMPLETE", "SUCCESS"].includes(status)) {
+        result.textContent = "TikTok 已发布完成。";
+        return;
+      }
+      const uploaded = Number(publishJob.uploaded_bytes || 0);
+      const total = Number(publishJob.total_bytes || 0);
+      const percent = total ? Math.min(100, Math.round(uploaded * 100 / total)) : 0;
+      result.textContent = status === "QUEUED"
+        ? "API 直发已排队，可关闭页面。"
+        : `TikTok 正在处理${percent ? ` · 上传 ${percent}%` : ""}……`;
+    }
+    result.textContent = "视频已提交 TikTok，平台仍在处理，可稍后回来查看。";
+  }
+
+  async function directPublish(job, packageValue, caption, privacy, comment, confirm, button) {
+    const result = $(".publish-result", button.closest(".publish-panel"));
+    if (!confirm.checked) {
+      result.textContent = "请先勾选一次发布确认。";
+      confirm.focus();
+      return;
+    }
+    button.disabled = true;
+    result.textContent = "正在创建 API 直发任务……";
+    try {
+      const response = await api(`/api/workflows/${encodeURIComponent(job.job_id)}/publish`, {
+        method: "POST",
+        body: JSON.stringify({
+          title: caption,
+          privacy_level: privacy.value,
+          allow_comment: comment.checked,
+          allow_duet: false,
+          allow_stitch: false,
+          brand_content_toggle: false,
+          brand_organic_toggle: false,
+          commercial_disclosure: false,
+          is_aigc: packageValue.media_kind === "dubbed",
+          bgm_mode: "none",
+          ownership_confirmed: confirm.checked,
+          publish_consent: confirm.checked,
+          music_usage_confirmed: confirm.checked,
+          branded_content_policy_confirmed: false
+        })
+      });
+      result.textContent = response.message || "API 直发已进入后台队列。";
+      await waitForDirectPublish(job, result);
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
   }
 
   async function shareOnMobile(packageValue, caption, result) {
@@ -221,8 +337,13 @@
     const loading = detailBlock("发布准备", "正在读取视频……");
     body.append(loading);
     try {
-      const response = await api(`/api/workflows/${encodeURIComponent(job.job_id)}/publish-package`);
-      loading.replaceWith(publishControls(job, response.package));
+      const [packageResponse, creatorResult] = await Promise.all([
+        api(`/api/workflows/${encodeURIComponent(job.job_id)}/publish-package`),
+        api("/api/tiktok/creator-info", { method: "POST" })
+          .then(value => ({ creator: value.creator }))
+          .catch(error => ({ error: error.message }))
+      ]);
+      loading.replaceWith(publishControls(job, packageResponse.package, creatorResult));
     } catch (error) {
       loading.replaceWith(detailBlock("发布准备失败", error.message));
     }

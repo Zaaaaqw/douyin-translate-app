@@ -485,6 +485,87 @@ class WorkflowApiTests(unittest.TestCase):
         self.assertIn("/studio`,", script)
         self.assertIn("clipboard.writeText", script)
 
+    def test_studio_script_offers_background_api_direct_publish(self):
+        script = app_module.STUDIO_JS.read_text(encoding="utf-8")
+
+        self.assertIn("API 直发", script)
+        self.assertIn("/api/tiktok/creator-info", script)
+        self.assertIn("/publish`,", script)
+        self.assertIn("/publish-status`)", script)
+        self.assertIn("ownership_confirmed", script)
+
+    def test_workflow_direct_publish_returns_before_upload_starts(self):
+        library = Path(self.temporary.name) / "library"
+        library.mkdir()
+        media = library / "source.mp4"
+        media.write_bytes(b"video")
+        job = self._ready_job(media, "original")
+        payload = {
+            "title": "Visit Shanghai #Shanghai",
+            "privacy_level": "PUBLIC_TO_EVERYONE",
+            "allow_comment": True,
+            "ownership_confirmed": True,
+            "publish_consent": True,
+            "music_usage_confirmed": True,
+            "is_aigc": False,
+        }
+
+        with patch.object(app_module, "default_library_root", return_value=library), patch.object(
+            app_module, "_start_workflow_direct_publish"
+        ) as start:
+            response = self.client.post(
+                f"/api/workflows/{job['job_id']}/publish",
+                json=payload,
+                auth=self.auth,
+            )
+
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.json()["job"]["status"], "QUEUED")
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args[0], job["job_id"])
+
+    def test_workflow_publish_worker_uses_exact_ready_media(self):
+        library = Path(self.temporary.name) / "library"
+        library.mkdir()
+        source = library / "source.mp4"
+        source.write_bytes(b"source")
+        job = self._ready_job(source, "original")
+        item = DouyinItem(video_id="video-1", video_path=str(source))
+        request = app_module.TikTokPublishRequest(
+            title="Visit Shanghai",
+            privacy_level="PUBLIC_TO_EVERYONE",
+            allow_comment=True,
+            ownership_confirmed=True,
+            publish_consent=True,
+            music_usage_confirmed=True,
+            is_aigc=False,
+        )
+
+        with patch.object(app_module, "default_library_root", return_value=library), patch.object(
+            app_module, "_library_item", return_value=item
+        ), patch.object(app_module, "_publish_tiktok_media", return_value={"job": {"status": "PROCESSING_UPLOAD"}}) as publish:
+            app_module._run_workflow_direct_publish(job["job_id"], request)
+
+        self.assertEqual(publish.call_args.args[1], source.resolve())
+        self.assertEqual(publish.call_args.args[2], request)
+
+    def test_workflow_publish_status_keeps_queued_state_local(self):
+        library = Path(self.temporary.name) / "library"
+        library.mkdir()
+        media = library / "source.mp4"
+        media.write_bytes(b"video")
+        job = self._ready_job(media, "original")
+
+        with patch.object(app_module, "default_library_root", return_value=library), patch.object(
+            app_module, "load_publish_job", return_value={"status": "QUEUED", "publish_id": ""}
+        ):
+            response = self.client.get(
+                f"/api/workflows/{job['job_id']}/publish-status", auth=self.auth
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["job"]["status"], "QUEUED")
+
     def test_runtime_verifier_rejects_duplicate_origin_dry_run(self):
         verifier = app_module.APP_DIR.parent / "deployment" / "verify-one-click-workflow.ps1"
         result = subprocess.run(
