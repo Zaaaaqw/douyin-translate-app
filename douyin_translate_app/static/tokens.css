@@ -1,0 +1,17 @@
+:root {
+  --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px; --space-xl: 40px; --space-2xl: 64px; --space-3xl: 96px; --space-4xl: 144px;
+  --text-xs: 0.75rem; --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.2rem; --text-xl: 1.44rem; --text-2xl: 1.728rem; --text-3xl: 2.074rem;
+  --text-display-s: 1.44rem; --text-display: 1.728rem; --text-section: 1.2rem; --text-title: 1rem; --text-lead: 1rem;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0); --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
+  --color-error: oklch(52% 0.19 27); --color-success: oklch(50% 0.12 150);
+  --container: 1440px; --gutter: 64px; --gap-columns: 32px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
+  --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-modal: 400; --z-toast: 500; --z-tooltip: 600;
+  --color-paper: #f5f3ed; --color-paper-2: #fffefa; --color-paper-3: #e9ede6;
+  --color-ink: #172820; --color-ink-2: #31483a; --color-muted: #4e6256;
+  --color-rule: #b7c6b9; --color-rule-light: #d8e0d7;
+  --color-accent: #205740; --color-accent-ink: #ffffff; --color-focus: #0b7655;
+  --font-display: "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif; --font-body: "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif; --font-outlier: var(--font-body);
+  --color-soft-green: #edf4eb; --color-soft-blue: #e8f0f7; --color-soft-red: #fcebed; --color-soft-amber: #fbf2d8; --color-deep: #102b20; --color-surface-dark: #1b2d24; --color-overlay: rgba(19,35,25,.48); --color-shadow: rgba(17,45,30,.08); --color-white: #ffffff; --radius-card: 10px; --radius-pill: 999px; --rule-hair: 1px; --shadow-card: none;
+  --tracking-display: -0.02em;
+}
