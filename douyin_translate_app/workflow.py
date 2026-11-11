@@ -70,21 +70,37 @@ def run_workflow(
             status="running",
             stage=stage,
             progress=5,
-            message="正在抓取原视频",
+            message="正在识别并抓取视频或图集",
             error="",
         )
-        capture = services.capture(job["share_text"])
-        _ensure_active(store, job_id)
-        video_id = str(_value(capture, "video_id", default="") or "")
-        if not video_id:
-            raise RuntimeError("抓取结果缺少视频 ID")
-        original_path = _path_value(capture, "video_path", "media_path")
-        store.update(
-            job_id,
-            video_id=video_id,
-            progress=25,
-            message="原视频已就绪",
-        )
+        video_id = str(job.get("video_id") or "")
+        is_gallery = (job.get("result") or {}).get("media_kind") == "gallery"
+        existing_item = services.get_item(video_id) if video_id and not is_gallery else None
+        original_path = _path_value(existing_item, "video_path", "media_path")
+        if video_id and original_path and Path(original_path).is_file() and _value(existing_item, "media_complete", default=True):
+            capture = existing_item
+            store.update(job_id, progress=25, message="已读取本地原视频，跳过重复抓取")
+        else:
+            capture = services.capture(job["share_text"])
+            _ensure_active(store, job_id)
+            video_id = str(_value(capture, "video_id", default="") or "")
+            if not video_id:
+                raise RuntimeError("抓取结果缺少视频 ID")
+            original_path = _path_value(capture, "video_path", "media_path")
+            store.update(
+                job_id,
+                video_id=video_id,
+                progress=25,
+                message="原视频已就绪",
+            )
+
+        if _value(capture, "media_kind") == "gallery":
+            result = dict(capture) if isinstance(capture, dict) else capture.as_dict()
+            _ensure_active(store, job_id)
+            store.update(job_id, status="completed", stage="collected", progress=100,
+                         message=f"已保存 {result['image_count']} 张图片及对应动态片段",
+                         error="", result=result)
+            return result
 
         effective_mode = "original"
         speech_detected = False

@@ -87,6 +87,36 @@ class WorkflowJobStoreTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_import_existing_is_idempotent_and_keeps_original_timestamp(self):
+        created_at = "2026-09-01T12:30:00+00:00"
+        first = self.store.import_existing(
+            video_id="7683773064894614830",
+            share_text="历史视频 7683773064894614830",
+            mode="original",
+            status="ready",
+            stage="publish",
+            progress=100,
+            message="历史记录 · 可以发布",
+            result={"video_id": "7683773064894614830", "media_path": "video.mp4"},
+            created_at=created_at,
+        )
+        second = self.store.import_existing(
+            video_id="7683773064894614830",
+            share_text="不会覆盖",
+            mode="smart",
+            status="completed",
+            stage="published",
+            progress=100,
+            message="不会覆盖",
+            result={},
+            created_at="2026-09-02T12:30:00+00:00",
+        )
+
+        self.assertEqual(first["job_id"], "legacy-7683773064894614830")
+        self.assertEqual(second["job_id"], first["job_id"])
+        self.assertEqual(second["created_at"], created_at)
+        self.assertEqual(len(self.store.list()), 1)
+
     def test_job_store_persists_and_lists_newest_first(self):
         first = self.store.create("https://v.douyin.com/first/", "smart")
         second = self.store.create("https://v.douyin.com/second/", "original")
@@ -155,6 +185,20 @@ class WorkflowOrchestrationTests(unittest.TestCase):
         self.assertTrue(result["speech_detected"])
         self.assertEqual(fake.calls, ["capture", "speech", "dub", "item"])
         self.assertEqual(self.store.list()[0]["status"], "ready")
+
+    def test_retry_resumes_from_existing_local_video(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "source.mp4"
+            source.write_bytes(b"video")
+            fake = FakeWorkflowServices(speech=True, original_path=str(source))
+            job_id = self.create_job("smart")
+            self.store.update(job_id, video_id="video-1", status="queued")
+
+            result = run_workflow(self.store, job_id, fake.services())
+
+            self.assertEqual(result["video_id"], "video-1")
+            self.assertNotIn("capture", fake.calls)
+            self.assertEqual(fake.calls, ["item", "speech", "dub", "item"])
 
     def test_smart_workflow_keeps_original_when_no_speech(self):
         fake = FakeWorkflowServices(
@@ -320,6 +364,16 @@ class WorkflowApiTests(unittest.TestCase):
             with self.assertRaises(NoSpeechDetected):
                 app_module._workflow_translate_speech("video-1")
 
+    def test_speech_adapter_stops_when_segment_translation_stays_empty(self):
+        with patch.object(
+            app_module,
+            "_translate_one",
+            side_effect=HTTPException(status_code=502, detail="英文字幕片段 [0] 经 3 轮尝试仍未完成（响应包含空英文）"),
+        ):
+            with self.assertRaises(RuntimeError) as raised:
+                app_module._workflow_translate_speech("video-1")
+            self.assertNotIsInstance(raised.exception, NoSpeechDetected)
+
     def test_caption_adapter_excludes_spoken_transcript(self):
         item = DouyinItem(
             video_id="video-1",
@@ -423,7 +477,7 @@ class WorkflowApiTests(unittest.TestCase):
 
         with patch.object(app_module, "default_library_root", return_value=library), patch.object(
             app_module, "launch_studio_assist", return_value={"job_id": "studio-1"}
-        ) as launch:
+        ) as launch, patch.object(app_module, "validate_complete_media"):
             original_job = self._ready_job(source, "original")
             original = self.client.post(
                 f"/api/workflows/{original_job['job_id']}/studio",
@@ -512,7 +566,7 @@ class WorkflowApiTests(unittest.TestCase):
 
         with patch.object(app_module, "default_library_root", return_value=library), patch.object(
             app_module, "_start_workflow_direct_publish"
-        ) as start:
+        ) as start, patch.object(app_module, "validate_complete_media"):
             response = self.client.post(
                 f"/api/workflows/{job['job_id']}/publish",
                 json=payload,

@@ -495,6 +495,8 @@
             <div class="card-title"><input class="item-check" type="checkbox" aria-label="选择视频 ${esc(item.video_id)}" /><div><h2>${esc(item.caption_zh || '未命名视频')}</h2><div class="meta">视频 ID：${esc(item.video_id)} · ${t.transcript_source === 'video_speech' ? '文案来源：视频口播' : '分享文字已保留 · 待识别口播'}</div></div></div>
             <div class="head-actions">
               <span class="badge ${t.transcript_source === 'video_speech' ? 'done' : ''}">${t.transcript_source === 'video_speech' ? '口播已翻译' : '待识别口播'}</span>
+              <span class="badge done published-status" ${item.workflow_status === 'published' ? '' : 'hidden'}>已发布 · 手动标记</span>
+              <button class="secondary mark-published" type="button" aria-pressed="${item.workflow_status === 'published'}" title="仅记录本地工作台状态，不改变 TikTok 发布结果">${item.workflow_status === 'published' ? '取消已发布标记' : '标记已发布'}</button>
               <button class="danger delete" type="button">删除视频</button>
             </div>
           </div>
@@ -603,6 +605,20 @@
       document.querySelectorAll('.card').forEach(card => {
         const id = card.dataset.id;
         const item = items.find(value => value.video_id === id) || {};
+        card.querySelector('.mark-published').onclick = async e => {
+          e.target.disabled = true;
+          try {
+            const nextStatus = item.workflow_status === 'published' ? 'auto' : 'published';
+            const result = await api(`/api/items/${encodeURIComponent(id)}/status`, {method:'PUT', body:JSON.stringify({status:nextStatus})});
+            Object.assign(item, result.item);
+            const published = item.workflow_status === 'published';
+            card.querySelector('.published-status').hidden = !published;
+            e.target.textContent = published ? '取消已发布标记' : '标记已发布';
+            e.target.setAttribute('aria-pressed', String(published));
+            showMessage(card, published ? '已标记为已发布（本地记录）' : '已取消已发布标记');
+          } catch(err) { showMessage(card, err.message, true); }
+          finally { e.target.disabled = false; }
+        };
         card.querySelector('.upgrade-source').onclick = async e => {
           if (!item.source_url) return;
           if (!window.confirm('重新检查此作品的高清地址并下载？现有分享文案与英文成片保留，较低分辨率源不会覆盖更高分辨率原片。')) return;

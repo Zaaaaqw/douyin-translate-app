@@ -23,6 +23,45 @@ function Test-OriginHealth {
     catch { return $false }
 }
 
+function Test-LoopbackProxyAvailable {
+    param([string]$ProxyUrl)
+
+    if ([string]::IsNullOrWhiteSpace($ProxyUrl)) { return $true }
+    try { $uri = [Uri]$ProxyUrl }
+    catch { return $true }
+    if ($uri.Host -notin @('127.0.0.1', 'localhost', '::1')) { return $true }
+
+    $port = $uri.Port
+    if ($port -le 0) { return $true }
+    try {
+        $client = [Net.Sockets.TcpClient]::new()
+        $connect = $client.ConnectAsync($uri.Host, $port)
+        if (-not $connect.Wait(800)) { return $false }
+        return $client.Connected
+    }
+    catch { return $false }
+    finally {
+        if ($null -ne $client) { $client.Dispose() }
+    }
+}
+
+function Disable-DeadLoopbackProxy {
+    $proxyNames = @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')
+    $configured = @(
+        foreach ($name in $proxyNames) {
+            $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+            if (-not [string]::IsNullOrWhiteSpace($value)) { $value }
+        }
+    )
+    $dead = @($configured | Where-Object { -not (Test-LoopbackProxyAvailable $_) })
+    if ($dead.Count -eq 0) { return }
+
+    foreach ($name in $proxyNames) {
+        [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+    }
+    Write-SupervisorLog 'disabled unreachable loopback proxy for origin process'
+}
+
 New-Item -ItemType Directory -Force -Path $DeployDir | Out-Null
 if (-not (Test-Path -LiteralPath $Python)) { throw "Python runtime missing: $Python" }
 if (-not (Test-Path -LiteralPath $PasswordFile)) { throw "Studio password file missing: $PasswordFile" }
@@ -62,6 +101,7 @@ try {
     $env:STUDIO_ADMIN_PASSWORD = (Get-Content -LiteralPath $PasswordFile -Raw).Trim()
     $env:PYTHONUNBUFFERED = '1'
     $env:PYTHONDONTWRITEBYTECODE = '1'
+    Disable-DeadLoopbackProxy
     Write-SupervisorLog "starting one origin supervisor pid=$PID"
 
     Push-Location $Root

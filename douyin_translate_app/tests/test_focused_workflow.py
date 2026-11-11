@@ -47,7 +47,7 @@ class FocusedWorkflowTests(unittest.TestCase):
         with TemporaryDirectory() as root:
             dest=Path(root)/'video.mp4';dest.write_bytes(b'old high quality')
             def download(session,url,path,workers):path.write_bytes(b'low quality');return 11
-            def probe(path):return {'has_video':True,'width':1080 if path==dest else 576,'height':1920 if path==dest else 1024}
+            def probe(path):return {'has_video':True,'has_audio':True,'width':1080 if path==dest else 576,'height':1920 if path==dest else 1024}
             with patch('douyin_translate_app.douyin_capture._download_video',side_effect=download),patch('douyin_translate_app.douyin_capture._probe_downloaded_video',side_effect=probe):
                 _,info,_=_download_validated_video(Mock(),['url'],dest,workers=1)
             self.assertEqual(dest.read_bytes(),b'old high quality')

@@ -101,6 +101,48 @@ class WorkflowJobStore:
             connection.commit()
         return self.get(job_id)  # type: ignore[return-value]
 
+    def import_existing(
+        self,
+        *,
+        video_id: str,
+        share_text: str,
+        mode: str,
+        status: str,
+        stage: str,
+        progress: int,
+        message: str,
+        result: dict[str, Any],
+        created_at: str,
+    ) -> dict[str, Any]:
+        """Add one pre-workflow library item without duplicating it on refresh."""
+        job_id = f"legacy-{video_id}"
+        timestamp = created_at or self._now()
+        with self._lock, closing(self._connect()) as connection:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO workflow_jobs (
+                    job_id, share_text, mode, status, stage, progress,
+                    message, error, video_id, result_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    share_text,
+                    mode,
+                    status,
+                    stage,
+                    max(0, min(100, int(progress))),
+                    message,
+                    "",
+                    video_id,
+                    json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                    timestamp,
+                    timestamp,
+                ),
+            )
+            connection.commit()
+        return self.get(job_id)  # type: ignore[return-value]
+
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._lock, closing(self._connect()) as connection:
             row = connection.execute(
@@ -143,6 +185,25 @@ class WorkflowJobStore:
                 raise KeyError(job_id)
             connection.commit()
         return self.get(job_id)  # type: ignore[return-value]
+
+    def delete(self, job_id: str) -> bool:
+        with self._lock, closing(self._connect()) as connection:
+            cursor = connection.execute("DELETE FROM workflow_jobs WHERE job_id = ?", (job_id,))
+            connection.commit()
+            return cursor.rowcount > 0
+
+    def delete_many(self, job_ids: list[str]) -> int:
+        values = list(dict.fromkeys(str(value) for value in job_ids if str(value)))
+        if not values:
+            return 0
+        placeholders = ",".join("?" for _ in values)
+        with self._lock, closing(self._connect()) as connection:
+            cursor = connection.execute(
+                f"DELETE FROM workflow_jobs WHERE job_id IN ({placeholders})",
+                values,
+            )
+            connection.commit()
+            return cursor.rowcount
 
     def mark_running_interrupted(self) -> int:
         with self._lock, closing(self._connect()) as connection:

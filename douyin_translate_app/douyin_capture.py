@@ -12,13 +12,15 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
 import requests
+from .gallery import GalleryCaptureResult, capture_gallery, parse_gallery
 
 
 PUBLIC_PARSE_ENDPOINT = "https://douyin.wtf/api/hybrid/video_data"
@@ -46,6 +48,7 @@ EDGE_PATHS = (
     Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
     Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
 )
+_BROWSER_PARSE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,7 @@ class CaptureResult:
 
 
 def extract_douyin_url(share_text: str) -> str:
+    share_text = (share_text or "").replace("https\\://", "https://").replace("http\\://", "http://")
     for match in URL_RE.findall(share_text or ""):
         candidate = match.rstrip(".,，。!！?？;；:'\"”’)]}>")
         parsed = urlparse(candidate)
@@ -235,6 +239,41 @@ def _first_media_url(video: dict[str, Any]) -> str:
     return str(_best_media_source(video)["url"])
 
 
+def _work_audio_urls(video: dict[str, Any]) -> list[str]:
+    # Only the target work's encoded soundtrack, never its separate music-library track.
+    urls: list[str] = []
+    for track in video.get("bit_rate_audio") or []:
+        meta = track.get("audio_meta") or {}
+        values = meta.get("url_list") or []
+        if isinstance(values, dict):
+            values = [values.get(key) for key in ("main_url", "backup_url", "fallback_url")]
+        if isinstance(values, str):
+            values = [values]
+        for value in values:
+            if isinstance(value, str) and _media_url_allowed(value) and value not in urls:
+                urls.append(value)
+    return urls
+
+
+def _metadata_from_browser_payload(payload: Any, video_id: str) -> dict[str, Any] | None:
+    if isinstance(payload, dict):
+        if str(payload.get("aweme_id") or "") == video_id and (isinstance(payload.get("video"), dict) or payload.get("images")):
+            try:
+                return parse_capture_payload({"code": 200, "data": payload})
+            except (RuntimeError, ValueError, TypeError):
+                return None
+        values = payload.values()
+    elif isinstance(payload, list):
+        values = payload
+    else:
+        return None
+    for value in values:
+        match = _metadata_from_browser_payload(value, video_id)
+        if match is not None:
+            return match
+    return None
+
+
 def parse_capture_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if int(payload.get("code") or 0) != 200 or not isinstance(payload.get("data"), dict):
         raise RuntimeError(str(payload.get("message") or payload.get("msg") or "抖音解析失败"))
@@ -242,6 +281,8 @@ def parse_capture_payload(payload: dict[str, Any]) -> dict[str, Any]:
     video_id = str(data.get("aweme_id") or data.get("id") or "").strip()
     if not re.fullmatch(r"\d{12,24}", video_id):
         raise RuntimeError("解析结果缺少有效的抖音作品 ID")
+    if data.get("images") or data.get("aweme_type") == 68:
+        return parse_gallery(data)
     video = data.get("video") or {}
     author = data.get("author") or {}
     description = str(data.get("desc") or "").strip()
@@ -264,6 +305,7 @@ def parse_capture_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "media_url": str(source["url"]),
         "media_urls": [candidate["url"] for candidate in ranked],
         "media_candidates": ranked,
+        "audio_urls": _work_audio_urls(video),
     }
 
 
@@ -389,6 +431,8 @@ def _parse_with_edge(
         )
         sequence = 0
         media_responses: list[str] = []
+        detail_requests: set[str] = set()
+        finished_requests: set[str] = set()
 
         def call(method: str, params: dict[str, Any] | None = None, timeout: float = 15) -> dict[str, Any]:
             nonlocal sequence
@@ -408,6 +452,9 @@ def _parse_with_edge(
                     response_url = str(response.get("url") or "")
                     mime = str(response.get("mimeType") or "")
                     resource_type = str((message.get("params") or {}).get("type") or "")
+                    host = (urlparse(response_url).hostname or "").lower()
+                    if (host == "douyin.com" or host.endswith(".douyin.com")) and "/aweme/" in response_url and "json" in mime:
+                        detail_requests.add(str(message["params"]["requestId"]))
                     looks_audio = mime.startswith("audio/") or bool(
                         re.search(r"(?:mime_type=audio|audio_mp4|/audio/)", response_url, re.IGNORECASE)
                     )
@@ -418,11 +465,13 @@ def _parse_with_edge(
                         and response_url not in media_responses
                     ):
                         media_responses.append(response_url)
+                elif message.get("method") == "Network.loadingFinished":
+                    finished_requests.add(str((message.get("params") or {}).get("requestId") or ""))
             raise RuntimeError(f"Edge DevTools {method} 超时")
 
         call("Page.enable")
-        call("Network.enable")
-        call("Page.navigate", {"url": f"https://www.douyin.com/video/{video_id}"})
+        call("Network.enable", {"maxTotalBufferSize": 30_000_000, "maxResourceBufferSize": 10_000_000})
+        call("Page.navigate", {"url": source_url})
         expression = """JSON.stringify({
           title: document.title,
           description: document.querySelector('meta[name=description]')?.content || '',
@@ -443,11 +492,18 @@ def _parse_with_edge(
             )
             raw_value = ((runtime.get("result") or {}).get("value")) or "{}"
             state = json.loads(raw_value)
-            current_url = str(state.get("videoCurrentSrc") or state.get("videoSrc") or "")
-            if _media_url_allowed(current_url):
-                break
-        state["mediaResponses"] = media_responses
-        return _browser_state_metadata(video_id, state)
+            for request_id in list(detail_requests & finished_requests):
+                detail_requests.discard(request_id)
+                try:
+                    response = call("Network.getResponseBody", {"requestId": request_id}, timeout=3)
+                    if response.get("base64Encoded"):
+                        continue
+                    metadata = _metadata_from_browser_payload(json.loads(response.get("body") or "{}"), video_id)
+                    if metadata is not None:
+                        return metadata
+                except (RuntimeError, ValueError):
+                    continue
+        raise RuntimeError("尚未取得目标作品的完整媒体信息，请确认登录后重试；已忽略未绑定作品的页面媒体")
     finally:
         if ws is not None:
             try:
@@ -507,6 +563,7 @@ def _download_validated_video(
     destination: Path,
     *,
     workers: int,
+    audio_urls: list[str] | None = None,
 ) -> tuple[int, dict[str, Any], str]:
     unique_urls = list(dict.fromkeys(str(value).strip() for value in media_urls if str(value).strip()))
     errors: list[str] = []
@@ -520,11 +577,17 @@ def _download_validated_video(
             if not probe["has_video"]:
                 stream_type = "纯音频" if probe["has_audio"] else "未知媒体"
                 raise RuntimeError(f"候选地址返回{stream_type}")
+            if not probe.get("has_audio") and audio_urls:
+                _attach_work_audio(session, candidate, audio_urls, probe, workers=workers)
+                probe = _probe_downloaded_video(candidate)
+                downloaded = candidate.stat().st_size
+            if not probe.get("has_audio"):
+                raise RuntimeError("音轨待补全：候选视频只有画面，请重新抓取完整源")
             if destination.is_file():
                 previous = _probe_downloaded_video(destination)
                 old_pixels = int(previous.get("width") or 0) * int(previous.get("height") or 0)
                 new_pixels = int(probe.get("width") or 0) * int(probe.get("height") or 0)
-                if previous.get("has_video") and old_pixels > new_pixels:
+                if previous.get("has_video") and previous.get("has_audio") and old_pixels > new_pixels:
                     probe = dict(previous, kept_existing=True)
                     return destination.stat().st_size, probe, ""
             os.replace(candidate, destination)
@@ -535,7 +598,56 @@ def _download_validated_video(
             if candidate.exists():
                 candidate.unlink()
     details = "；".join(errors[-3:]) or "没有媒体候选地址"
-    raise RuntimeError("下载结果缺少视频画面流：" + details)
+    raise RuntimeError("下载结果音视频不完整：" + details)
+
+
+def _attach_work_audio(session, video: Path, audio_urls: list[str], video_probe: dict, *, workers: int) -> None:
+    import imageio_ffmpeg
+
+    audio = video.with_suffix(".audio.m4a")
+    merged = video.with_suffix(".merged.mp4")
+    for url in dict.fromkeys(audio_urls):
+        if not _media_url_allowed(url):
+            continue
+        try:
+            _download_video(session, url, audio, workers=workers)
+            probe = _probe_downloaded_video(audio)
+            duration = float(video_probe.get("duration") or 0)
+            if not probe.get("has_audio") or duration <= 0 or abs(float(probe.get("duration") or 0) - duration) > max(1.0, duration * .02):
+                continue
+            # No shortest/retiming: retain the original video timeline and encoded pixels.
+            result = subprocess.run([
+                imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-y",
+                "-i", str(video), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0",
+                "-c", "copy", "-movflags", "+faststart", str(merged),
+            ], capture_output=True, timeout=180)
+            if result.returncode == 0:
+                validate_complete_media(merged)
+                os.replace(merged, video)
+                return
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            continue
+        finally:
+            audio.unlink(missing_ok=True)
+            merged.unlink(missing_ok=True)
+    raise RuntimeError("音轨待补全：未取得同一作品的有效完整音轨，原文件已保留")
+
+
+def validate_complete_media(path: Path) -> None:
+    """Fail closed on missing or unreadable video/audio, without decoding an entire film."""
+    import av
+
+    try:
+        with av.open(str(path)) as container:
+            if not container.streams.video or not container.streams.audio:
+                raise RuntimeError("音轨待补全：视频缺少画面或音轨，请重新抓取后重试")
+            next(container.decode(audio=0))
+        with av.open(str(path)) as container:
+            next(container.decode(video=0))
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError("音视频校验失败：文件损坏或音轨读取失败，请重新抓取后重试") from exc
 
 
 def _download_video(
@@ -724,11 +836,15 @@ def capture_douyin_video(
     session: requests.Session | None = None,
     strategy: str = "balanced",
     download_workers: int = 4,
-) -> CaptureResult:
+    item_lock_factory: Callable[[str], threading.Lock] | None = None,
+    on_status: Callable[[str], None] | None = None,
+) -> CaptureResult | GalleryCaptureResult:
     source_url = extract_douyin_url(share_text)
     root = root.resolve()
     client = session or requests.Session()
     parser = "public-douyin-parser"
+    if on_status:
+        on_status("正在解析作品信息")
 
     strategy = str(strategy or "balanced").strip().lower()
     if strategy not in {"fast", "balanced", "browser"}:
@@ -748,6 +864,8 @@ def capture_douyin_video(
                 return parse_capture_payload(response.json())
             except (requests.RequestException, ValueError, RuntimeError) as exc:
                 last_error = exc
+                if isinstance(exc, requests.HTTPError) and getattr(exc.response, "status_code", 0) in {400, 401, 403, 404, 410}:
+                    break
                 if attempt < 3:
                     time.sleep(0.8 * attempt)
         assert last_error is not None
@@ -755,7 +873,8 @@ def capture_douyin_video(
 
     if strategy == "browser":
         try:
-            metadata = _parse_with_edge(source_url, root=root, session=client)
+            with _BROWSER_PARSE_LOCK:
+                metadata = _parse_with_edge(source_url, root=root, session=client)
             parser = "edge-browser-cdp"
         except Exception as edge_error:
             try:
@@ -774,13 +893,28 @@ def capture_douyin_video(
             metadata = parse_public()
         except Exception as public_error:
             try:
-                metadata = _parse_with_edge(source_url, root=root, session=client)
+                with _BROWSER_PARSE_LOCK:
+                    metadata = _parse_with_edge(source_url, root=root, session=client)
                 parser = "edge-browser-cdp"
             except Exception as edge_error:
                 raise RuntimeError(
                     f"公共解析器失败（{public_error}）；浏览器兜底也失败（{edge_error}）"
                 ) from edge_error
     metadata["parser"] = parser
+    if on_status:
+        on_status("正在下载高清素材")
+    lock = item_lock_factory(str(metadata["video_id"])) if item_lock_factory else nullcontext()
+    with lock:
+        return _capture_resolved(metadata, parser=parser, root=root, source_url=source_url,
+                                 client=client, force=force, download_workers=download_workers,
+                                 parse_public=parse_public)
+
+
+def _capture_resolved(metadata: dict[str, Any], *, parser: str, root: Path,
+                      source_url: str, client: requests.Session, force: bool,
+                      download_workers: int, parse_public: Callable[[], dict[str, Any]]) -> CaptureResult | GalleryCaptureResult:
+    if metadata.get("media_kind") == "gallery":
+        return capture_gallery(metadata, root=root, session=client, source_url=source_url, force=force)
     video_id = metadata["video_id"]
     video_path = root / f"douyin_video_{video_id}.mp4"
     info_path = root / "captures" / video_id / "info.json"
@@ -788,7 +922,7 @@ def capture_douyin_video(
 
     if not force and video_path.exists() and video_path.stat().st_size >= 1024 and info_path.exists():
         cached_probe = _probe_downloaded_video(video_path)
-        if not cached_probe["has_video"]:
+        if not cached_probe["has_video"] or not cached_probe.get("has_audio"):
             force = True
         existing: dict[str, Any] = {}
         try:
@@ -840,6 +974,7 @@ def capture_douyin_video(
             media_urls,
             video_path,
             workers=download_workers,
+            audio_urls=metadata.get("audio_urls"),
         )
     except Exception as initial_error:
         if parser != "edge-browser-cdp":
@@ -850,6 +985,7 @@ def capture_douyin_video(
             [public_metadata.get("media_url"), *(public_metadata.get("media_urls") or [])],
             video_path,
             workers=download_workers,
+            audio_urls=public_metadata.get("audio_urls"),
         )
         metadata = public_metadata
         parser = "public-douyin-parser-after-browser"

@@ -1,25 +1,29 @@
 from __future__ import annotations
 
 import os
+import json
 import base64
 import hashlib
 import hmac
 import html
 import re
 import secrets
+import shutil
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal
-from urllib.parse import quote
+from typing import Any, Callable, Literal, Literal
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+import av
 import requests
 
 from .bgm import (
@@ -34,13 +38,18 @@ from .bgm import (
     select_bgm_track,
 )
 from .content_store import (
+    DouyinItem,
     default_library_root,
     delete_douyin_item,
     discover_douyin_items,
     save_translation,
+    save_workflow_status,
     set_library_root,
 )
-from .douyin_capture import capture_douyin_video
+from .douyin_capture import capture_douyin_video, validate_complete_media
+from .speech_pipeline import _media_has_audio
+from .gallery import gallery_asset, gallery_directory, gallery_zip, load_gallery
+from .gallery_publish import GalleryPublishRequest, account_binding, photo_path, photo_signature, prepare_photo, signed_photo_url
 from .job_store import WorkflowJobStore
 from .tiktok_client import (
     TikTokAPIError,
@@ -52,17 +61,20 @@ from .tiktok_client import (
     generate_pkce_verifier,
     initialize_direct_post,
     initialize_direct_post_from_url,
+    initialize_photo_post,
     revoke as revoke_tiktok,
     upload_video,
     user_info as query_user_info,
     utf16_length,
 )
 from .tiktok_store import (
+    STORE_LOCK as TIKTOK_STORE_LOCK,
     TikTokConfig,
     clear_tokens,
     consume_oauth_context,
     create_oauth_state,
     load_publish_job,
+    load_publish_jobs,
     load_tokens,
     save_publish_job,
 )
@@ -93,9 +105,18 @@ DUB_LOCK = threading.Lock()
 DUB_JOBS_LOCK = threading.RLock()
 DUB_JOBS: dict[str, dict[str, Any]] = {}
 CAPTURE_LOCK = threading.Lock()
+CAPTURE_SLOTS = threading.BoundedSemaphore(2)
+CAPTURE_INFLIGHT_LOCK = threading.Lock()
+CAPTURE_INFLIGHT: dict[str, Future[Any]] = {}
 CAPTURE_JOBS_LOCK = threading.RLock()
 CAPTURE_JOBS: dict[str, dict[str, Any]] = {}
 PUBLISH_LOCK = threading.Lock()
+GALLERY_PUBLISH_LOCK = threading.RLock()
+GALLERY_TRANSLATION_LOCK = threading.RLock()
+PUBLISH_RECONCILE_LOCK = threading.Lock()
+COMPLETED_RETENTION_LOCK = threading.Lock()
+PUBLISH_RECONCILE_AT: dict[str, float] = {}
+COMPLETED_RETENTION_LIMIT = 20
 SANDBOX_AUTO_PUBLISH_JOBS_LOCK = threading.RLock()
 SANDBOX_AUTO_PUBLISH_JOBS: dict[str, dict[str, Any]] = {}
 LIBRARY_CACHE_LOCK = threading.RLock()
@@ -108,7 +129,7 @@ ITEM_LOCKS: dict[str, threading.Lock] = {}
 DEFAULT_TRANSLATE_WORKERS = max(1, min(6, int(os.getenv("TRANSLATE_WORKERS", "3"))))
 TRANSLATION_JOBS_LOCK = threading.RLock()
 TRANSLATION_JOBS: dict[str, dict[str, Any]] = {}
-app = FastAPI(title="丽湖视频工作室", version="1.9.3")
+app = FastAPI(title="丽湖视频工作室", version="1.11.0", docs_url=None, redoc_url=None, openapi_url=None)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 WORKFLOW_DB_PATH = Path(
     os.getenv("WORKFLOW_DB_PATH") or (APP_DIR.parent / "workflow_jobs.sqlite3")
@@ -164,8 +185,34 @@ def _admin_credentials() -> tuple[str, str]:
     )
 
 
+SAFE_HTTP_METHODS = {"GET", "HEAD", "OPTIONS"}
+SECURITY_HEADERS = {
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+}
+
+
+def _is_cross_site_request(request: Request) -> bool:
+    fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+    if fetch_site:
+        return fetch_site not in {"same-origin", "none"}
+    origin = request.headers.get("origin", "").strip()
+    if not origin:
+        return False
+    return urlsplit(origin).netloc.lower() != request.headers.get("host", "").strip().lower()
+
+
 @app.middleware("http")
 async def protect_studio(request: Request, call_next):
+    response = await _guard_studio(request, call_next)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    return response
+
+
+async def _guard_studio(request: Request, call_next):
     path = request.url.path
     public_callback = path == "/api/tiktok/oauth/callback"
     if public_callback or not (path.startswith("/studio") or path.startswith("/api/")):
@@ -197,11 +244,13 @@ async def protect_studio(request: Request, call_next):
             status_code=401,
             headers={"WWW-Authenticate": 'Basic realm="Lihu Video Studio", charset="UTF-8"'},
         )
+    if request.method.upper() not in SAFE_HTTP_METHODS and _is_cross_site_request(request):
+        return PlainTextResponse("已拒绝跨站请求。", status_code=403)
     return await call_next(request)
 
 
 class TranslateRequest(BaseModel):
-    asr_model: str = Field(default="auto", pattern="^(auto|small|medium|turbo)$")
+    asr_model: Literal["auto", "small", "medium", "turbo"] = "auto"
     force: bool = False
     workers: int = Field(default=DEFAULT_TRANSLATE_WORKERS, ge=1, le=6)
 
@@ -213,10 +262,10 @@ class BatchTranslateRequest(TranslateRequest):
 class DubRequest(BaseModel):
     voice_name: str = Field(default="en-US-AriaNeural-Female", min_length=3, max_length=200)
     voice_rate: float = Field(default=1.12, ge=0.6, le=1.8)
-    quality: str = Field(default="high", pattern="^(standard|high|ultra)$")
-    subtitle_mode: str = Field(default="speech", pattern="^(speech|caption)$")
-    asr_model: str = Field(default="auto", pattern="^(auto|small|medium|turbo)$")
-    encoder: str = Field(default="auto", pattern="^(auto|gpu|cpu)$")
+    quality: Literal["standard", "high", "ultra"] = "high"
+    subtitle_mode: Literal["speech", "caption"] = "speech"
+    asr_model: Literal["auto", "small", "medium", "turbo"] = "auto"
+    encoder: Literal["auto", "gpu", "cpu"] = "auto"
     preserve_original_audio: bool = True
     original_audio_volume: float = Field(default=0.28, ge=0.0, le=1.0)
     duck_original_audio: bool = True
@@ -231,6 +280,10 @@ class BatchDeleteRequest(BaseModel):
     video_ids: list[str] = Field(min_length=1, max_length=100)
 
 
+class WorkflowBatchDeleteRequest(BaseModel):
+    job_ids: list[str] = Field(min_length=1, max_length=100)
+
+
 class ManualTranslation(BaseModel):
     caption_en: str = Field(min_length=1, max_length=2200)
     transcript_en: str = ""
@@ -239,6 +292,10 @@ class ManualTranslation(BaseModel):
 
 class LibraryRootRequest(BaseModel):
     path: str = Field(min_length=1, max_length=1000)
+
+
+class VideoStatusRequest(BaseModel):
+    status: Literal["auto", "published"]
 
 
 class CaptureRequest(BaseModel):
@@ -518,9 +575,20 @@ def _run_capture_job(job_id: str, request: CaptureRequest) -> None:
                 force=request.force,
                 strategy=request.strategy,
                 download_workers=request.download_workers,
+                item_lock_factory=_item_lock,
             )
         _update_capture_job(job_id, progress=90, message="视频已下载，正在更新素材库……")
         _invalidate_library_cache()
+        if result.as_dict().get("media_kind") == "gallery":
+            job = WORKFLOW_STORE.create(request.share_text.strip(), "original")
+            WORKFLOW_STORE.update(job["job_id"], video_id=result.video_id, status="completed",
+                                  stage="collected", progress=100, message="图集已保存，可在新版工作台预览下载",
+                                  result=result.as_dict())
+            _update_capture_job(job_id, status="completed", progress=100,
+                                message="图集已保存，请在新版工作台查看",
+                                result={"capture": result.as_dict(), "workflow_job_id": job["job_id"]},
+                                completed_at=_now_iso())
+            return
         item = _library_item(result.video_id, force=True)
         payload = {
             "capture": result.as_dict(),
@@ -764,7 +832,7 @@ def tiktok_public_media(
     _, path = _resolve_dubbed_video(video_id)
     if variant:
         try:
-            path = resolve_mixed_variant(path, variant)
+            path = _resolve_publish_variant(path, variant)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     return FileResponse(path, media_type="video/mp4")
@@ -936,7 +1004,12 @@ async def bgm_upload(
         content_length = 0
     if content_length > MAX_BGM_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="单个 BGM 文件最大 80MB")
-    payload = await request.body()
+    buffer = bytearray()
+    async for chunk in request.stream():
+        buffer.extend(chunk)
+        if len(buffer) > MAX_BGM_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="单个 BGM 文件最大 80MB")
+    payload = bytes(buffer)
     try:
         track = save_bgm_upload(
             filename,
@@ -1152,6 +1225,7 @@ def tiktok_studio_assist(video_id: str, request: TikTokStudioRequest) -> dict[st
     caption = request.caption.strip()
     if utf16_length(caption) > 2200:
         raise HTTPException(status_code=400, detail="TikTok 文案超过 2200 个 UTF-16 字符")
+    _check_publish_media(path)
     try:
         job = launch_studio_assist(
             video_id=video_id,
@@ -1200,7 +1274,39 @@ def tiktok_creator_info() -> dict[str, Any]:
         creator = query_creator_info(str(tokens["access_token"]))
     except (TikTokAPIError, requests.RequestException) as exc:
         raise _tiktok_error(exc) from exc
-    return {"creator": creator}
+    return {"creator": {
+        **creator,
+        "account_binding": account_binding(config, tokens),
+        "authorized_scopes": str(tokens.get("scope") or ""),
+    }}
+
+
+def _check_publish_media(path: Path) -> None:
+    try:
+        validate_complete_media(path)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _publish_snapshot(path: Path) -> Path:
+    # A distinct copy keeps re-rendering from changing an in-flight upload or URL pull.
+    snapshot = path.parent / f"publish-{secrets.token_hex(16)}.mp4"
+    try:
+        shutil.copyfile(path, snapshot)
+        _check_publish_media(snapshot)
+    except BaseException:
+        snapshot.unlink(missing_ok=True)
+        raise
+    return snapshot
+
+
+def _resolve_publish_variant(path: Path, variant: str) -> Path:
+    if re.fullmatch(r"publish-[0-9a-f]{32}\.mp4", variant):
+        candidate = (path.parent / variant).resolve()
+        if candidate.parent != path.parent.resolve() or not candidate.is_file():
+            raise ValueError("发布快照不存在")
+        return candidate
+    return resolve_mixed_variant(path, variant)
 
 
 def _publish_tiktok_media(
@@ -1226,6 +1332,7 @@ def _publish_tiktok_media(
         raise HTTPException(status_code=400, detail="品牌合作内容的可见范围不可设为仅自己")
     if utf16_length(request.title) > 2200:
         raise HTTPException(status_code=400, detail="TikTok 文案超过 2200 个 UTF-16 字符")
+    _check_publish_media(path)
     try:
         path, bgm_info = _prepare_bgm_video(
             item,
@@ -1240,6 +1347,10 @@ def _publish_tiktok_media(
     except (RuntimeError, OSError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    path = _publish_snapshot(path)
+    media_stat = path.stat()
+    with path.open("rb") as media_file:
+        media_sha256 = hashlib.file_digest(media_file, "sha256").hexdigest()
     config = _tiktok_config()
     with PUBLISH_LOCK:
         try:
@@ -1279,12 +1390,12 @@ def _publish_tiktok_media(
                 initialized = initialize_direct_post_from_url(
                     access_token,
                     video_url=(
-                        pull_media_url_factory(str(bgm_info.get("variant") or ""))
+                        pull_media_url_factory(path.name)
                         if pull_media_url_factory
                         else _signed_tiktok_media_url(
                             config,
                             video_id,
-                            variant=str(bgm_info.get("variant") or ""),
+                            variant=path.name,
                         )
                     ),
                     **post_kwargs,
@@ -1311,6 +1422,9 @@ def _publish_tiktok_media(
                     "uploaded_bytes": 0,
                     "total_bytes": path.stat().st_size,
                     "bgm": bgm_info,
+                    "media_path": str(path),
+                    "media_sha256": media_sha256,
+                    "media_version": f"{media_stat.st_mtime_ns:x}-{media_stat.st_size:x}",
                     "created_at": now,
                     "updated_at": now,
                 },
@@ -1490,6 +1604,8 @@ def tiktok_publish_status(video_id: str) -> dict[str, Any]:
     config = _tiktok_config()
     try:
         tokens = active_tokens(config)
+        if job.get("account_binding") and not hmac.compare_digest(job["account_binding"], account_binding(config, tokens)):
+            raise HTTPException(status_code=409, detail="请切回发布时的 TikTok 账号后查看状态")
         remote = fetch_publish_status(str(tokens["access_token"]), publish_id)
     except (TikTokAPIError, requests.RequestException) as exc:
         raise _tiktok_error(exc) from exc
@@ -1497,9 +1613,26 @@ def tiktok_publish_status(video_id: str) -> dict[str, Any]:
         **remote,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
+    remote_status = str(remote.get("status") or "").upper()
     if remote.get("fail_reason"):
         updates["fail_reason"] = remote["fail_reason"]
-    job = save_publish_job(video_id, updates)
+    elif remote_status in {"PUBLISH_COMPLETE", "SUCCESS"}:
+        updates["fail_reason"] = ""
+    with GALLERY_PUBLISH_LOCK:
+        latest = load_publish_job(video_id)
+        if str(latest.get("publish_id") or "") != publish_id:
+            return {"job": latest}
+        latest_status = str(latest.get("status") or "").upper()
+        if latest_status in {"PUBLISH_COMPLETE", "SUCCESS", "FAILED"}:
+            if (latest_status in {"PUBLISH_COMPLETE", "SUCCESS"}
+                    and remote_status in {"PUBLISH_COMPLETE", "SUCCESS"}
+                    and latest.get("fail_reason")):
+                latest = save_publish_job(video_id, {
+                    "fail_reason": "", "updated_at": updates["updated_at"],
+                })
+            return {"job": latest}
+        job = save_publish_job(video_id, updates)
+        _complete_workflow_publish(video_id, job)
     return {"job": job}
 
 
@@ -1520,6 +1653,11 @@ def _tiktok_verification_file(filename: str) -> FileResponse:
     if not path.is_file():
         raise HTTPException(status_code=404, detail="验证文件不存在")
     return FileResponse(path, media_type="text/plain; charset=utf-8", filename=filename)
+
+
+@app.get("/tiktok-media/{filename}", include_in_schema=False)
+def tiktok_media_verification(filename: str) -> FileResponse:
+    return _tiktok_verification_file(filename)
 
 
 @app.get("/terms/{filename}")
@@ -1577,6 +1715,22 @@ def _delete_one(video_id: str) -> dict[str, Any]:
     return result
 
 
+@app.put("/api/items/{video_id}/status")
+def update_video_status(video_id: str, request: VideoStatusRequest) -> dict[str, Any]:
+    with _item_lock(video_id):
+        item = _library_item(video_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="未找到该视频")
+        try:
+            save_workflow_status(item, request.status)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="视频状态保存失败，请检查素材目录写入权限") from exc
+        _invalidate_library_cache()
+        return {"item": item.public_dict(), "message": "工作台状态已保存；TikTok 发布状态与实际文件保持不变"}
+
+
 @app.delete("/api/items/{video_id}")
 def delete_item(video_id: str) -> dict[str, Any]:
     with CAPTURE_LOCK, DUB_LOCK, _item_lock(video_id):
@@ -1631,6 +1785,7 @@ def capture(request: CaptureRequest) -> dict[str, Any]:
                 force=request.force,
                 strategy=request.strategy,
                 download_workers=request.download_workers,
+                item_lock_factory=_item_lock,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1885,24 +2040,60 @@ def dubbed_media(video_id: str) -> FileResponse:
     )
 
 
-def _workflow_capture(share_text: str) -> dict[str, Any]:
-    with CAPTURE_LOCK:
-        result = capture_douyin_video(
-            share_text,
-            root=default_library_root(),
-            force=False,
-            strategy="balanced",
-            download_workers=4,
-        )
+def _workflow_capture(share_text: str, job_id: str = "") -> dict[str, Any]:
+    root = default_library_root()
+    key = share_text.strip()
+    def status(message: str) -> None:
+        if job_id:
+            WORKFLOW_STORE.update(job_id, message=message)
+    with CAPTURE_INFLIGHT_LOCK:
+        pending = CAPTURE_INFLIGHT.get(key)
+        owner = pending is None
+        if owner:
+            pending = Future()
+            CAPTURE_INFLIGHT[key] = pending
+    assert pending is not None
+    if owner:
+        try:
+            status("等待抓取名额")
+            with CAPTURE_SLOTS:
+                result = capture_douyin_video(
+                    share_text, root=root, force=False, strategy="balanced",
+                    download_workers=4, item_lock_factory=_item_lock, on_status=status,
+                )
+            pending.set_result(result)
+        except BaseException as exc:
+            pending.set_exception(exc)
+            raise
+        finally:
+            with CAPTURE_INFLIGHT_LOCK:
+                if CAPTURE_INFLIGHT.get(key) is pending:
+                    CAPTURE_INFLIGHT.pop(key)
+    else:
+        status("等待同一作品抓取完成")
+        result = pending.result()
     _invalidate_library_cache()
-    return result.as_dict()
+    value = result.as_dict()
+    if value.get("media_kind") == "gallery":
+        try:
+            manifest = _translate_gallery_manifest(
+                root, str(value["video_id"]), str(value["gallery_version"])
+            )
+            value.update({key: manifest[key] for key in (
+                "caption_en", "publish_copy_en", "title_en"
+            )})
+        except Exception as exc:
+            value["translation_error"] = str(exc)
+    return value
 
 
 def _no_speech_detail(detail: Any) -> bool:
     text = str(detail or "").lower()
     return any(
         marker in text
-        for marker in ("未检测到", "没有清晰口播", "no speech", "speech segments")
+        for marker in (
+            "未检测到清晰口播", "未检测到口播", "没有清晰口播",
+        )
     )
 
 
@@ -1910,7 +2101,7 @@ def _workflow_translate_speech(video_id: str) -> dict[str, Any]:
     try:
         result = _translate_one(video_id, force=False, asr_model="auto")
     except HTTPException as exc:
-        if exc.status_code == 400 and _no_speech_detail(exc.detail):
+        if exc.status_code in {400, 502, 503, 504} and _no_speech_detail(exc.detail):
             raise NoSpeechDetected(str(exc.detail)) from exc
         raise RuntimeError(str(exc.detail)) from exc
     return {**result, "speech_detected": True}
@@ -1932,7 +2123,12 @@ def _workflow_translate_caption(video_id: str) -> dict[str, Any]:
 
 
 def _workflow_dub(video_id: str) -> dict[str, Any]:
-    result = _dub_one(video_id, DubRequest())
+    # Speech-mode Smart workflow replaces the source voice; mixing the source
+    # soundtrack back in also mixes the original Chinese speech back in.
+    result = _dub_one(
+        video_id,
+        DubRequest(preserve_original_audio=False, original_audio_volume=0),
+    )
     manifest = result.get("manifest") or {}
     item = result.get("item") or {}
     path = str(
@@ -1948,6 +2144,7 @@ def _workflow_get_item(video_id: str) -> dict[str, Any]:
     if not item:
         raise RuntimeError(f"未找到视频 {video_id}")
     value = item.public_dict()
+    value["media_complete"] = _media_has_audio(Path(item.video_path)) is True
     translation = value.get("translation") or {}
     value["caption_en"] = str(
         translation.get("tiktok_caption")
@@ -1976,9 +2173,9 @@ def _workflow_recommend_music(item: Any) -> list[dict[str, Any]]:
     return recommendations
 
 
-def _workflow_services() -> WorkflowServices:
+def _workflow_services(job_id: str = "") -> WorkflowServices:
     return WorkflowServices(
-        capture=_workflow_capture,
+        capture=lambda share_text: _workflow_capture(share_text, job_id),
         translate_speech=_workflow_translate_speech,
         translate_caption=_workflow_translate_caption,
         dub=_workflow_dub,
@@ -1989,7 +2186,7 @@ def _workflow_services() -> WorkflowServices:
 
 def _run_workflow_job(job_id: str) -> None:
     try:
-        run_workflow(WORKFLOW_STORE, job_id, _workflow_services())
+        run_workflow(WORKFLOW_STORE, job_id, _workflow_services(job_id))
     except Exception:
         # run_workflow has already persisted the stage and error for the UI.
         pass
@@ -2002,6 +2199,164 @@ def _start_workflow_thread(job_id: str) -> None:
         name=f"workflow-{job_id[:8]}",
         daemon=True,
     ).start()
+
+
+def _workflow_public_label(
+    job: dict[str, Any], publish_jobs: dict[str, dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    job = dict(job)
+    video_id = str(job.get("video_id") or (job.get("result") or {}).get("video_id") or "")
+    publish_job = (publish_jobs or {}).get(video_id) if publish_jobs is not None else load_publish_job(video_id)
+    if str((publish_job or {}).get("workflow_job_id") or "") != job["job_id"]:
+        publish_job = {}
+    job["publish_status"] = str((publish_job or {}).get("status") or "").upper()
+    job["publish_fail_reason"] = str((publish_job or {}).get("fail_reason") or "")
+    job["published_via_api"] = job["status"] == "completed" and job["publish_status"] in {"PUBLISH_COMPLETE", "SUCCESS"}
+    job["published_manually"] = False
+    if re.fullmatch(r"\d{12,24}", video_id):
+        root = default_library_root().resolve()
+        path = (root / "translations" / video_id / "workflow_status.json").resolve()
+        if root in path.parents:
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+                job["published_manually"] = isinstance(value, dict) and value.get("status") == "published"
+            except (OSError, ValueError, UnicodeError):
+                pass
+    return job
+
+
+def _prune_completed_workflows() -> None:
+    """Keep the newest 20 API-confirmed local videos; never delete unconfirmed work."""
+    with COMPLETED_RETENTION_LOCK:
+        all_jobs = WORKFLOW_STORE.list(limit=100000)
+        by_video: dict[str, list[dict[str, Any]]] = {}
+        for job in all_jobs:
+            video_id = str(job.get("video_id") or "")
+            if video_id:
+                by_video.setdefault(video_id, []).append(job)
+        groups = []
+        for video_id, related in by_video.items():
+            if not all(job["status"] == "completed" for job in related):
+                continue
+            publish_job = load_publish_job(video_id)
+            if str(publish_job.get("status") or "").upper() not in {"PUBLISH_COMPLETE", "SUCCESS"}:
+                continue
+            if len(related) == 1 and str(publish_job.get("workflow_job_id") or "") not in {"", related[0]["job_id"]}:
+                continue
+            latest = max(related, key=lambda job: (job["updated_at"], job["job_id"]))
+            groups.append(latest)
+        groups.sort(key=lambda job: (job["updated_at"], job["job_id"]), reverse=True)
+        for old in groups[COMPLETED_RETENTION_LIMIT:]:
+            try:
+                workflow_delete_video(old["job_id"])
+            except (HTTPException, OSError):
+                # Keep the record for a later retry instead of silently losing it.
+                continue
+
+
+def _schedule_completed_retention() -> None:
+    threading.Thread(target=_prune_completed_workflows, name="workflow-retention", daemon=True).start()
+
+
+def _complete_workflow_publish(video_id: str, publish_job: dict[str, Any]) -> None:
+    if str(publish_job.get("status") or "").upper() not in {"PUBLISH_COMPLETE", "SUCCESS"}:
+        return
+    workflow_job_id = str(publish_job.get("workflow_job_id") or "")
+    if not workflow_job_id:
+        return
+    changed = False
+    for job in WORKFLOW_STORE.list(limit=100000):
+        eligible = job["status"] == "ready" or (
+            (job.get("result") or {}).get("media_kind") == "gallery" and job["stage"] == "collected"
+        )
+        if job["job_id"] != workflow_job_id or str(job.get("video_id") or "") != video_id or not eligible:
+            continue
+        result = dict(job.get("result") or {})
+        result["published_at"] = str(publish_job.get("updated_at") or datetime.now(timezone.utc).isoformat())
+        WORKFLOW_STORE.update(
+            job["job_id"], status="completed", stage="published", progress=100,
+            message="TikTok API 已确认发布", result=result,
+        )
+        changed = True
+    if changed:
+        _schedule_completed_retention()
+
+
+def _reconcile_publish_statuses(jobs: list[dict[str, Any]], publish_jobs: dict[str, dict[str, Any]]) -> None:
+    """Reconcile saved successes immediately and check pending remote jobs off-request."""
+    candidates = []
+    now = time.monotonic()
+    for job in jobs:
+        video_id = str(job.get("video_id") or "")
+        publish_job = publish_jobs.get(video_id) or {}
+        if str(publish_job.get("workflow_job_id") or "") != job["job_id"]:
+            continue
+        status = str(publish_job.get("status") or "").upper()
+        gallery_pending = (job.get("result") or {}).get("media_kind") == "gallery" and job["stage"] == "collected"
+        if gallery_pending and status in {"QUEUED", "SUBMITTING"} and not publish_job.get("publish_id"):
+            try:
+                updated = datetime.fromisoformat(str(publish_job.get("updated_at") or ""))
+                if updated.tzinfo is None:
+                    updated = updated.replace(tzinfo=timezone.utc)
+                stale = (datetime.now(timezone.utc) - updated).total_seconds() >= 600
+            except ValueError:
+                stale = False
+            active_name = f"gallery-publish-{job['job_id'][:8]}"
+            if stale and not any(t.name == active_name and t.is_alive() for t in threading.enumerate()):
+                with GALLERY_PUBLISH_LOCK, TIKTOK_STORE_LOCK:
+                    latest = load_publish_job(video_id)
+                    unchanged = all(latest.get(key) == publish_job.get(key) for key in
+                                    ("workflow_job_id", "publish_id", "status", "created_at", "updated_at"))
+                    if not unchanged or any(t.name == active_name and t.is_alive() for t in threading.enumerate()):
+                        continue
+                    # A queued task has not contacted TikTok; a submitting task may have.
+                    status = "FAILED" if status == "QUEUED" else "UNKNOWN"
+                    publish_job = save_publish_job(video_id, {
+                        "status": status,
+                        "fail_reason": "服务重启，待发布任务已停止，可重试" if status == "FAILED"
+                        else "服务在提交时中断，请先在 TikTok 查看作品，避免重复发布",
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    })
+                    publish_jobs[video_id] = publish_job
+        if job["status"] == "ready" and status == "QUEUED" and not publish_job.get("publish_id"):
+            try:
+                queued_at = datetime.fromisoformat(str(publish_job.get("updated_at") or ""))
+                if queued_at.tzinfo is None:
+                    queued_at = queued_at.replace(tzinfo=timezone.utc)
+                stale = (datetime.now(timezone.utc) - queued_at).total_seconds() >= 600
+            except ValueError:
+                stale = False
+            active_name = f"workflow-publish-{job['job_id'][:8]}"
+            if stale and not any(thread.name == active_name and thread.is_alive() for thread in threading.enumerate()):
+                publish_job = save_publish_job(video_id, {
+                    "status": "FAILED",
+                    "fail_reason": "发布任务在服务重启后未完成，请重新提交",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                })
+                publish_jobs[video_id] = publish_job
+                status = "FAILED"
+        if (job["status"] == "ready" or gallery_pending) and status in {"PUBLISH_COMPLETE", "SUCCESS"}:
+            _complete_workflow_publish(video_id, publish_job)
+        elif (job["status"] == "ready" or gallery_pending) and publish_job.get("publish_id") and status in {"PROCESSING_UPLOAD", "PROCESSING_DOWNLOAD", "SEND_TO_USER_INBOX"}:
+            if now - PUBLISH_RECONCILE_AT.get(video_id, 0) >= 15:
+                candidates.append(video_id)
+    if not candidates or not PUBLISH_RECONCILE_LOCK.acquire(blocking=False):
+        return
+    selected = list(dict.fromkeys(candidates))[:3]
+    for video_id in selected:
+        PUBLISH_RECONCILE_AT[video_id] = now
+
+    def worker() -> None:
+        try:
+            for video_id in selected:
+                try:
+                    tiktok_publish_status(video_id)
+                except (HTTPException, OSError):
+                    pass
+        finally:
+            PUBLISH_RECONCILE_LOCK.release()
+
+    threading.Thread(target=worker, name="tiktok-status-reconcile", daemon=True).start()
 
 
 def _workflow_or_404(job_id: str) -> dict[str, Any]:
@@ -2018,20 +2373,485 @@ def create_workflow(request: CreateWorkflowRequest) -> dict[str, Any]:
     return {"job": job}
 
 
+def _legacy_item_caption(item: Any) -> str:
+    translation = item.translation if isinstance(item.translation, dict) else {}
+    for key in ("publish_copy_en", "caption_en", "speech_transcript_en", "transcript_en"):
+        value = str(translation.get(key) or "").strip()
+        if value:
+            return value
+    return str(item.caption_zh or item.transcript_zh or "").strip()
+
+
+def _legacy_item_created_at(item: Any) -> str:
+    try:
+        timestamp = Path(item.video_path).stat().st_mtime
+    except (OSError, TypeError, ValueError):
+        return datetime.now(timezone.utc).isoformat()
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
+
+
+def _sync_legacy_items_to_workflows() -> int:
+    """Expose videos created before the v2 workflow database in the new task list."""
+    existing_video_ids = {
+        str(job.get("video_id") or "")
+        for job in WORKFLOW_STORE.list(limit=100000)
+        if str(job.get("video_id") or "")
+    }
+    imported = 0
+    for item in _library_items():
+        video_id = str(item.video_id or "")
+        if not video_id or video_id in existing_video_ids:
+            continue
+        original_path = Path(str(item.video_path or "")).resolve()
+        dubbed_path = Path(str(item.dubbed_video_path or "")).resolve() if item.dubbed_video_path else None
+        use_dubbed = bool(item.dubbed and dubbed_path and dubbed_path.is_file())
+        media_path = dubbed_path if use_dubbed else original_path
+        if not media_path.is_file():
+            continue
+        caption = _legacy_item_caption(item)
+        translation = item.translation if isinstance(item.translation, dict) else {}
+        result = {
+            "video_id": video_id,
+            "effective_mode": "dubbed" if use_dubbed else "original",
+            "speech_detected": translation.get("transcript_source") == "video_speech",
+            "media_kind": "dubbed" if use_dubbed else "original",
+            "media_path": str(media_path),
+            "caption": caption,
+            "music_recommendations": [],
+            "legacy_imported": True,
+        }
+        WORKFLOW_STORE.import_existing(
+            video_id=video_id,
+            share_text=str(item.source_url or item.caption_zh or f"历史视频 {video_id}"),
+            mode="smart" if use_dubbed else "original",
+            status="ready",
+            stage="publish",
+            progress=100,
+            message="历史记录 · 可以发布",
+            result=result,
+            created_at=_legacy_item_created_at(item),
+        )
+        existing_video_ids.add(video_id)
+        imported += 1
+    return imported
+
+
 @app.get("/api/workflows")
 def list_workflows(limit: int = 100) -> dict[str, Any]:
+    _sync_legacy_items_to_workflows()
     jobs = WORKFLOW_STORE.list(limit=max(1, min(200, int(limit))))
-    return {"jobs": jobs, "count": len(jobs)}
+    publish_jobs = load_publish_jobs()
+    _reconcile_publish_statuses(jobs, publish_jobs)
+    jobs = WORKFLOW_STORE.list(limit=max(1, min(200, int(limit))))
+    return {"jobs": [_workflow_public_label(job, publish_jobs) for job in jobs], "count": len(jobs)}
 
 
 @app.get("/api/workflows/{job_id}")
 def workflow_detail(job_id: str) -> dict[str, Any]:
-    return {"job": _workflow_or_404(job_id)}
+    return {"job": _workflow_public_label(_workflow_or_404(job_id))}
+
+
+def _gallery_for_job(job_id: str) -> tuple[Path, str, str, dict]:
+    job = _workflow_or_404(job_id)
+    result = job.get("result") or {}
+    if job["status"] != "completed" or result.get("media_kind") != "gallery":
+        raise HTTPException(status_code=409, detail="图集尚未完成")
+    root = default_library_root()
+    video_id = str(result.get("video_id") or "")
+    version = str(result.get("gallery_version") or "")
+    try:
+        manifest = load_gallery(root, video_id, version)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=404, detail="图集清单缺失或损坏，请重新抓取") from exc
+    return root, video_id, version, manifest
+
+
+def _gallery_title(caption_en: str) -> str:
+    first_line = next((line.strip() for line in caption_en.splitlines() if line.strip()), "")
+    return first_line[:90].rstrip()
+
+
+def _translate_gallery_manifest(root: Path, video_id: str, version: str, *, force: bool = False) -> dict:
+    with GALLERY_TRANSLATION_LOCK:
+        manifest = load_gallery(root, video_id, version)
+        if not force and all(str(manifest.get(key) or "").strip() for key in (
+            "caption_en", "publish_copy_en", "title_en"
+        )):
+            return manifest
+        caption_zh = str(manifest.get("caption") or "").strip()
+        if not caption_zh:
+            raise RuntimeError("这条图集没有可翻译的原文文案")
+        translated = translate_item(DouyinItem(
+            video_id=video_id,
+            caption_zh=caption_zh,
+            transcript_zh="",
+            source_url=str(manifest.get("source_url") or ""),
+        ))
+        caption_en = str(translated.get("caption_en") or "").strip()
+        publish_copy = str(translated.get("tiktok_caption") or caption_en).strip()
+        if not caption_en or not publish_copy:
+            raise RuntimeError("图集文案翻译结果为空，请重试")
+        manifest.update(
+            caption_en=caption_en,
+            publish_copy_en=publish_copy,
+            title_en=_gallery_title(caption_en),
+            translation_provider=translated.get("provider") or {},
+            translated_at=str(translated.get("created_at") or _now_iso()),
+        )
+        path = gallery_directory(root, video_id, version) / "manifest.json"
+        temporary = path.with_name("manifest.translation.tmp")
+        temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(path)
+        return manifest
+
+
+@app.get("/api/workflows/{job_id}/gallery")
+def workflow_gallery(job_id: str) -> dict[str, Any]:
+    _, _, _, manifest = _gallery_for_job(job_id)
+    return {"gallery": manifest}
+
+
+@app.post("/api/workflows/{job_id}/gallery-translation")
+def workflow_gallery_translation(job_id: str, force: bool = False) -> dict[str, Any]:
+    root, video_id, version, _ = _gallery_for_job(job_id)
+    try:
+        manifest = _translate_gallery_manifest(root, video_id, version, force=force)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"图集英文文案生成失败：{exc}") from exc
+    return {"gallery": manifest}
+
+
+def _tiktok_public_photo_response(video_id: str, version: str, index: int, expires: int, signature: str):
+    config = TikTokConfig.load()
+    now = int(time.time())
+    expected = photo_signature(config.media_signing_secret, video_id, version, index, expires)
+    if not config.media_signing_secret or not now <= expires <= now + 86400 or not hmac.compare_digest(signature, expected):
+        raise HTTPException(status_code=403, detail="图片链接签名无效或已过期")
+    try:
+        path = photo_path(default_library_root(), video_id, version, index)
+        if not path.is_file():
+            raise FileNotFoundError()
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=404, detail="发布图片不存在") from exc
+    # Signed URLs are unguessable and expire after six hours. Public edge caching keeps
+    # TikTok's pull independent from a brief origin/tunnel interruption.
+    return FileResponse(path, media_type="image/jpeg",
+                        headers={"Cache-Control": "public, max-age=14400, immutable"})
+
+
+@app.get("/tiktok-media/photos/{video_id}/{version}/{expires}/{signature}/{index}.jpg", include_in_schema=False)
+def tiktok_public_photo_path(video_id: str, version: str, expires: int, signature: str, index: int):
+    return _tiktok_public_photo_response(video_id, version, index, expires, signature)
+
+
+@app.get("/tiktok-media/photos/{video_id}/{version}/{index}.jpg", include_in_schema=False)
+def tiktok_public_photo(video_id: str, version: str, index: int, expires: int, signature: str):
+    # Compatibility for already-issued URLs; new posts use the path-only route above.
+    return _tiktok_public_photo_response(video_id, version, index, expires, signature)
+
+
+def _validate_photo_urls(config: TikTokConfig, urls: list[str], paths: list[Path]) -> None:
+    if len(urls) != len(paths):
+        raise ValueError("图片公网预检参数不一致")
+    base = urlsplit(config.media_base_url)
+    prefix = base.path.rstrip("/") + "/photos/"
+    now = int(time.time())
+    for url, path in zip(urls, paths):
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme != "https"
+            or parsed.netloc.lower() != base.netloc.lower()
+            or parsed.query
+            or parsed.fragment
+            or not parsed.path.startswith(prefix)
+        ):
+            raise ValueError(f"图片 {path.name} 的发布地址无效")
+        parts = parsed.path[len(prefix):].split("/")
+        if len(parts) != 5 or not parts[4].endswith(".jpg"):
+            raise ValueError(f"图片 {path.name} 的发布地址无效")
+        video_id, version, expires_text, signature, filename = parts
+        try:
+            expires = int(expires_text)
+            index = int(filename[:-4])
+        except ValueError as exc:
+            raise ValueError(f"图片 {path.name} 的发布地址无效") from exc
+        if path.name != f"{index:03d}.jpg":
+            raise ValueError(f"图片 {path.name} 与发布地址不匹配")
+        expected = photo_signature(config.media_signing_secret, video_id, version, index, expires)
+        if not config.media_signing_secret or not hmac.compare_digest(signature, expected):
+            raise ValueError(f"图片 {path.name} 的发布签名无效")
+        if not now <= expires <= now + 86400:
+            raise ValueError(f"图片 {path.name} 的发布链接已过期")
+        try:
+            size = path.stat().st_size
+            with path.open("rb") as stream:
+                header = stream.read(3)
+                stream.seek(-2, os.SEEK_END)
+                trailer = stream.read(2)
+        except OSError as exc:
+            raise ValueError(f"图片 {path.name} 不存在或不可读取") from exc
+        if not 4 < size <= 20_000_000 or not header.startswith(b"\xff\xd8") or trailer != b"\xff\xd9":
+            raise ValueError(f"图片 {path.name} 不是完整的 JPEG 文件")
+        try:
+            with av.open(str(path)) as container:
+                next(container.decode(video=0))
+        except (av.FFmpegError, OSError, StopIteration) as exc:
+            raise ValueError(f"图片 {path.name} 不是完整的 JPEG 文件") from exc
+
+
+def _run_gallery_publish(job_id: str, request: GalleryPublishRequest) -> None:
+    current = _workflow_or_404(job_id)
+    video_id = str(current.get("video_id") or "")
+    initializing = False
+    try:
+        root, video_id, version, _ = _gallery_for_job(job_id)
+        config = _tiktok_config()
+        with PUBLISH_LOCK:
+            tokens = active_tokens(config)
+            if not hmac.compare_digest(request.account_binding, account_binding(config, tokens)):
+                raise ValueError("TikTok 账号已切换，请重新打开发布面板并确认账号")
+            access_token = str(tokens["access_token"])
+            if request.publish_mode == "DIRECT_POST":
+                creator = query_creator_info(access_token)
+                if request.privacy_level not in (creator.get("privacy_level_options") or []):
+                    raise ValueError("所选隐私级别不在账号当前允许的选项中")
+                if request.allow_comment and creator.get("comment_disabled"):
+                    raise ValueError("该账号已关闭评论权限")
+            paths = [prepare_photo(root, video_id, version, index) for index in request.image_indices]
+            urls = [signed_photo_url(config, video_id, version, index) for index in request.image_indices]
+            _validate_photo_urls(config, urls, paths)
+            save_publish_job(video_id, {
+                "status": "SUBMITTING",
+                "media_kind": "gallery", "gallery_version": version,
+                "image_indices": request.image_indices, "cover_index": request.cover_index,
+                "total_bytes": sum(path.stat().st_size for path in paths),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+            initializing = True
+            initialized = initialize_photo_post(
+                access_token, photo_urls=urls, cover_index=request.cover_index,
+                title=request.title.strip(), description=request.description.strip(),
+                privacy_level=request.privacy_level, disable_comment=not request.allow_comment,
+                auto_add_music=request.auto_add_music, is_aigc=request.is_aigc,
+                brand_content_toggle=request.brand_content_toggle,
+                brand_organic_toggle=request.brand_organic_toggle,
+                post_mode=request.publish_mode,
+            )
+            save_publish_job(video_id, {
+                "status": "PROCESSING_DOWNLOAD", "publish_id": str(initialized["publish_id"]),
+                "publish_mode": request.publish_mode,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
+    except Exception as exc:
+        # A lost init response can still mean a post was accepted; never blindly retry it.
+        unknown = initializing and (
+            not isinstance(exc, TikTokAPIError) or not exc.code or exc.code == "publish_outcome_unknown"
+        )
+        reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
+        if unknown:
+            reason = "提交结果待确认，请先在 TikTok 查看作品，避免重复发布。 " + str(reason)
+        save_publish_job(video_id, {
+            "status": "UNKNOWN" if unknown else "FAILED", "fail_reason": str(reason),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+
+
+def _start_gallery_publish(job_id: str, request: GalleryPublishRequest) -> None:
+    threading.Thread(target=_run_gallery_publish, args=(job_id, request.model_copy(deep=True)),
+                     name=f"gallery-publish-{job_id[:8]}", daemon=True).start()
+
+
+@app.post("/api/workflows/{job_id}/gallery-publish", status_code=202)
+def workflow_gallery_publish(job_id: str, request: GalleryPublishRequest):
+    with GALLERY_PUBLISH_LOCK:
+        root, video_id, version, manifest = _gallery_for_job(job_id)
+        if not all((request.ownership_confirmed, request.publish_consent, request.music_usage_confirmed)):
+            raise HTTPException(status_code=400, detail="请预览图片并确认内容权利、发布及音乐使用声明")
+        if max(request.image_indices) > len(manifest["images"]) or request.cover_index >= len(request.image_indices):
+            raise HTTPException(status_code=400, detail="选图编号或封面超出范围")
+        if request.publish_mode == "DIRECT_POST" and not request.privacy_level:
+            raise HTTPException(status_code=400, detail="请选择图集可见性")
+        if request.publish_mode == "MEDIA_UPLOAD" and any((
+            request.allow_comment, request.auto_add_music, request.brand_content_toggle,
+            request.brand_organic_toggle, request.commercial_disclosure,
+        )):
+            raise HTTPException(status_code=400, detail="TikTok 草稿的可见性、评论、音乐和商业设置请在 TikTok 内完成")
+        commercial = request.brand_content_toggle or request.brand_organic_toggle
+        if request.commercial_disclosure != commercial:
+            raise HTTPException(status_code=400, detail="请核对商业内容披露")
+        if request.brand_content_toggle and (not request.branded_content_policy_confirmed or request.privacy_level == "SELF_ONLY"):
+            raise HTTPException(status_code=400, detail="品牌合作需确认品牌政策，并选择非私密可见范围")
+        current = load_publish_job(video_id)
+        status = str(current.get("status") or "").upper()
+        if status in {"QUEUED", "SUBMITTING", "PROCESSING_UPLOAD", "PROCESSING_DOWNLOAD"}:
+            return {"job": current, "message": "发布任务正在进行，请勿重复提交"}
+        if status and status != "FAILED":
+            raise HTTPException(status_code=409, detail="已有发布记录或结果待确认，请先查看 TikTok 作品，避免重复发布")
+        for index in request.image_indices:
+            try:
+                gallery_asset(root, video_id, version, index, "image")
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="选中的图片已缺失，请重新抓取") from exc
+        now = datetime.now(timezone.utc).isoformat()
+        queued = save_publish_job(video_id, {
+            "status": "QUEUED", "workflow_job_id": job_id, "publish_id": "",
+            "media_kind": "gallery", "gallery_version": version,
+            "account_binding": request.account_binding,
+            "title": request.title.strip(), "description": request.description.strip(),
+            "publish_mode": request.publish_mode,
+            "privacy_level": request.privacy_level, "auto_add_music": request.auto_add_music,
+            "fail_reason": "", "uploaded_bytes": 0, "total_bytes": 0,
+            "created_at": now, "updated_at": now,
+        })
+        _start_gallery_publish(job_id, request)
+        message = "图集已上传到 TikTok 草稿队列" if request.publish_mode == "MEDIA_UPLOAD" else "图集已进入后台发布队列"
+        return {"job": queued, "message": message}
+
+
+@app.get("/api/workflows/{job_id}/gallery/{index}/{kind}")
+def workflow_gallery_asset(job_id: str, index: int, kind: str, download: bool = False) -> FileResponse:
+    root, video_id, version, _ = _gallery_for_job(job_id)
+    try:
+        path = gallery_asset(root, video_id, version, index, kind)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=404, detail="图集素材不存在") from exc
+    return FileResponse(path, filename=path.name,
+                        content_disposition_type="attachment" if download else "inline",
+                        headers={"Cache-Control": "private, no-cache", "X-Content-Type-Options": "nosniff"})
+
+
+@app.get("/api/workflows/{job_id}/gallery.zip")
+def workflow_gallery_zip(job_id: str) -> StreamingResponse:
+    root, video_id, version, _ = _gallery_for_job(job_id)
+    try:
+        archive = gallery_zip(root, video_id, version)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=409, detail="图集文件不完整或超过打包大小限制") from exc
+
+    def chunks():
+        try:
+            while block := archive.read(128 * 1024):
+                yield block
+        finally:
+            archive.close()
+    return StreamingResponse(chunks(), media_type="application/zip",
+                             headers={"Content-Disposition": f'attachment; filename="douyin-{video_id}.zip"',
+                                      "Cache-Control": "private, no-store"},
+                             background=BackgroundTask(archive.close))
+
+
+@app.put("/api/workflows/{job_id}/status")
+def workflow_local_status(job_id: str, request: VideoStatusRequest) -> dict[str, Any]:
+    job = _workflow_or_404(job_id)
+    if (job.get("result") or {}).get("media_kind") == "gallery":
+        raise HTTPException(status_code=409, detail="图集目前只支持预览和下载，不标记为视频发布")
+    if job["status"] in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="请等待当前视频处理结束后再标记")
+    if request.status == "published" and job["status"] not in {"ready", "completed"}:
+        raise HTTPException(status_code=409, detail="只有已完成处理的视频可以标记为已发布")
+    video_id = str(job.get("video_id") or (job.get("result") or {}).get("video_id") or "")
+    if not video_id:
+        raise HTTPException(status_code=409, detail="该任务尚未抓取到视频")
+    result = update_video_status(video_id, request)
+    return {"job": _workflow_public_label(job), "message": result["message"]}
+
+
+@app.delete("/api/workflows/{job_id}/video")
+def workflow_delete_video(job_id: str) -> dict[str, Any]:
+    with GALLERY_PUBLISH_LOCK:
+        return _delete_workflow_video(job_id)
+
+
+def _delete_workflow_video(job_id: str) -> dict[str, Any]:
+    result = _delete_workflow_jobs([job_id])
+    if result["failures"]:
+        failure = result["failures"][0]
+        raise HTTPException(status_code=404 if failure["reason"] == "任务不存在" else 409,
+                            detail=failure["reason"])
+    return {**result, "message": "本地素材和相关任务记录已删除"}
+
+
+def _delete_workflow_jobs(job_ids: list[str]) -> dict[str, Any]:
+    requested = list(dict.fromkeys(str(value).strip() for value in job_ids if str(value).strip()))
+    snapshot = WORKFLOW_STORE.list(limit=100000)
+    by_id = {job["job_id"]: job for job in snapshot}
+    selected = [by_id[job_id] for job_id in requested if job_id in by_id]
+    failures = [{"job_id": job_id, "reason": "任务不存在"} for job_id in requested if job_id not in by_id]
+    selected_by_group: dict[str, list[dict[str, Any]]] = {}
+    for job in selected:
+        video_id = str(job.get("video_id") or (job.get("result") or {}).get("video_id") or "")
+        selected_by_group.setdefault(f"video:{video_id}" if video_id else f"job:{job['job_id']}", []).append(job)
+
+    root = default_library_root()
+    library: dict[str, Any] | None = None
+    deleted_job_ids: list[str] = []
+    changed_library = False
+    for jobs in selected_by_group.values():
+        representative = jobs[0]
+        video_id = str(representative.get("video_id") or (representative.get("result") or {}).get("video_id") or "")
+        related = [job for job in snapshot if job["job_id"] == representative["job_id"] or
+                   (video_id and job.get("video_id") == video_id)]
+        reason = ""
+        if any(job["status"] in {"queued", "running"} for job in related):
+            reason = "请等待相关任务处理结束后再删除"
+        publish_job = load_publish_job(video_id) if video_id else None
+        if not reason and publish_job and publish_job.get("status") not in {"FAILED", "PUBLISH_COMPLETE", "SUCCESS"}:
+            reason = "发布正在处理或状态待确认，请确认发布结束后再删除"
+        if reason:
+            failures.extend({"job_id": job["job_id"], "reason": reason} for job in jobs)
+            continue
+        try:
+            if video_id:
+                if library is None:
+                    library = {item.video_id: item for item in _library_items(root=root)}
+                with CAPTURE_LOCK, DUB_LOCK, _item_lock(video_id):
+                    if (representative.get("result") or {}).get("media_kind") == "gallery":
+                        directory = gallery_directory(root, video_id)
+                        if directory.exists():
+                            shutil.rmtree(directory)
+                            changed_library = True
+                    elif video_id in library:
+                        delete_douyin_item(video_id, root=root, item=library[video_id])
+                        changed_library = True
+        except (OSError, ValueError) as exc:
+            failures.extend({"job_id": job["job_id"], "reason": f"本地素材删除失败：{exc}"} for job in jobs)
+            continue
+        deleted_job_ids.extend(job["job_id"] for job in related)
+
+    deleted_job_ids = list(dict.fromkeys(deleted_job_ids))
+    WORKFLOW_STORE.delete_many(deleted_job_ids)
+    if changed_library:
+        _invalidate_library_cache()
+    failed_ids = {failure["job_id"] for failure in failures}
+    success_count = sum(1 for job_id in requested if job_id not in failed_ids and job_id in deleted_job_ids)
+    return {
+        "requested_count": len(requested),
+        "success_count": success_count,
+        "failure_count": len(failures),
+        "deleted_job_ids": deleted_job_ids,
+        "failures": failures,
+    }
+
+
+@app.post("/api/workflows/delete-selected")
+def workflow_delete_selected(request: WorkflowBatchDeleteRequest) -> dict[str, Any]:
+    with GALLERY_PUBLISH_LOCK:
+        result = _delete_workflow_jobs(request.job_ids)
+    return {**result, "message": f"已删除 {result['success_count']} 项，跳过 {result['failure_count']} 项"}
 
 
 @app.post("/api/workflows/{job_id}/retry")
 def retry_workflow(job_id: str) -> dict[str, Any]:
+    with GALLERY_PUBLISH_LOCK:
+        return _retry_workflow(job_id)
+
+
+def _retry_workflow(job_id: str) -> dict[str, Any]:
     job = _workflow_or_404(job_id)
+    if (job.get("result") or {}).get("media_kind") == "gallery":
+        publication = load_publish_job(str(job.get("video_id") or ""))
+        if publication and publication.get("status") not in {"FAILED", "PUBLISH_COMPLETE", "SUCCESS"}:
+            raise HTTPException(status_code=409, detail="请先确认图集发布结束，再重新抓取")
     if job["status"] in {"queued", "running"}:
         raise HTTPException(status_code=409, detail="任务仍在处理中")
     job = WORKFLOW_STORE.update(
@@ -2041,7 +2861,7 @@ def retry_workflow(job_id: str) -> dict[str, Any]:
         progress=0,
         message="任务已重新进入队列",
         error="",
-        video_id=None,
+        video_id=job.get("video_id") or (job.get("result") or {}).get("video_id"),
         result={},
     )
     _start_workflow_thread(job_id)
@@ -2070,6 +2890,8 @@ def _workflow_publish_media(
     if job["status"] not in {"ready", "completed"}:
         raise HTTPException(status_code=409, detail="视频仍在处理中")
     result = job.get("result") or {}
+    if result.get("media_kind") == "gallery":
+        raise HTTPException(status_code=409, detail="这是图片或实况图集，请使用图集预览与下载")
     path_value = str(result.get("media_path") or "").strip()
     if not path_value:
         raise HTTPException(status_code=404, detail="任务没有可发布的视频")
@@ -2132,7 +2954,7 @@ def tiktok_workflow_public_media(
     _, _, media_path = _workflow_publish_media(job_id)
     if variant:
         try:
-            media_path = resolve_mixed_variant(media_path, variant)
+            media_path = _resolve_publish_variant(media_path, variant)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
     return FileResponse(media_path, media_type="video/mp4")
@@ -2199,13 +3021,13 @@ def workflow_direct_publish(job_id: str, request: TikTokPublishRequest) -> dict[
     if not video_id:
         raise HTTPException(status_code=404, detail="任务缺少可发布的视频编号")
     current = load_publish_job(video_id)
-    if (
-        str(current.get("workflow_job_id") or "") == job_id
-        and str(current.get("status") or "").upper() in {
-            "QUEUED", "PROCESSING_UPLOAD", "PROCESSING_DOWNLOAD"
-        }
-    ):
-        return {"job": current, "message": "API 直发任务正在进行"}
+    if str(current.get("workflow_job_id") or "") == job_id:
+        status = str(current.get("status") or "").upper()
+        if status in {"QUEUED", "PROCESSING_UPLOAD", "PROCESSING_DOWNLOAD"}:
+            return {"job": current, "message": "API 直发任务正在进行"}
+        if status in {"PUBLISH_COMPLETE", "SUCCESS"}:
+            raise HTTPException(status_code=409, detail="该视频已通过 API 发布，请勿重复提交")
+    _check_publish_media(media_path)
     queued = save_publish_job(
         video_id,
         {
@@ -2227,7 +3049,10 @@ def workflow_direct_publish(job_id: str, request: TikTokPublishRequest) -> dict[
 
 @app.get("/api/workflows/{job_id}/publish-status")
 def workflow_direct_publish_status(job_id: str) -> dict[str, Any]:
-    job, result, _ = _workflow_publish_media(job_id)
+    job = _workflow_or_404(job_id)
+    result = job.get("result") or {}
+    if result.get("media_kind") != "gallery":
+        job, result, _ = _workflow_publish_media(job_id)
     video_id = str(result.get("video_id") or job.get("video_id") or "").strip()
     current = load_publish_job(video_id)
     if not current:
@@ -2276,6 +3101,7 @@ def workflow_studio(job_id: str, request: TikTokStudioRequest) -> dict[str, Any]
     ).strip()
     music_title = request.music_title.strip() or str(first.get("title") or "").strip()
     music_artist = request.music_artist.strip() or str(first.get("artist") or "").strip()
+    _check_publish_media(path)
     try:
         studio_job_value = launch_studio_assist(
             video_id=str(result.get("video_id") or job.get("video_id") or ""),

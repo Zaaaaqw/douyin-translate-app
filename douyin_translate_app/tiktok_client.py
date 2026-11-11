@@ -420,3 +420,41 @@ def fetch_publish_status(access_token: str, publish_id: str) -> dict[str, Any]:
     )
     payload = _json_response(response, "查询 TikTok 发布状态")
     return payload.get("data", {}) or {}
+
+
+def initialize_photo_post(
+    access_token: str, *, photo_urls: list[str], cover_index: int,
+    title: str, description: str, privacy_level: str, disable_comment: bool,
+    auto_add_music: bool, is_aigc: bool, brand_content_toggle: bool, brand_organic_toggle: bool,
+    post_mode: str = "DIRECT_POST",
+) -> dict[str, Any]:
+    if not 1 <= len(photo_urls) <= 35 or not 0 <= cover_index < len(photo_urls):
+        raise TikTokAPIError("请选择 1–35 张照片及有效封面")
+    if any(not url.startswith("https://") for url in photo_urls):
+        raise TikTokAPIError("照片地址需要 HTTPS")
+    if utf16_length(title) > 90 or utf16_length(description) > 4000:
+        raise TikTokAPIError("照片标题或描述过长")
+    if post_mode not in {"DIRECT_POST", "MEDIA_UPLOAD"}:
+        raise TikTokAPIError("图集发布模式无效")
+    post_info = {"title": title, "description": description}
+    if post_mode == "DIRECT_POST":
+        post_info.update({
+            "privacy_level": privacy_level,
+            "disable_comment": disable_comment,
+            "auto_add_music": auto_add_music,
+            "brand_content_toggle": brand_content_toggle,
+            "brand_organic_toggle": brand_organic_toggle,
+        })
+    response = requests.post(
+        "https://open.tiktokapis.com/v2/post/publish/content/init/",
+        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json; charset=UTF-8"},
+        json={
+            "media_type": "PHOTO", "post_mode": post_mode, "is_aigc": is_aigc,
+            "post_info": post_info,
+            "source_info": {"source": "PULL_FROM_URL", "photo_images": photo_urls, "photo_cover_index": cover_index},
+        }, timeout=HTTP_TIMEOUT,
+    )
+    data = _json_response(response, "发布 TikTok 图集").get("data", {}) or {}
+    if not data.get("publish_id"):
+        raise TikTokAPIError("图集提交结果待确认：平台未返回发布编号", code="publish_outcome_unknown")
+    return data

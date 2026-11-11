@@ -18,6 +18,7 @@ LEGACY_TRANSCRIPT_RE = re.compile(
 VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"}
 SETTINGS_PATH = Path(__file__).resolve().parent / "settings.json"
 SKIP_DIRS = {
+    "galleries",
     ".git",
     ".buildvenv",
     ".packvenv",
@@ -54,11 +55,20 @@ class DouyinItem:
     dubbed: bool = False
     dub_manifest: dict[str, Any] | None = None
 
+    workflow_status: str = "auto"
+    workflow_status_updated_at: str = ""
+
     def public_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["has_video"] = bool(self.video_path)
         data["video_version"] = _file_version(self.video_path)
         data["dubbed_version"] = _file_version(self.dubbed_video_path)
+        actual_status = "pending_publish" if self.dubbed else (
+            "pending_generation" if self.translated and (self.translation or {}).get("transcript_source") == "video_speech"
+            else "pending_translation"
+        )
+        data["workflow_status_effective"] = actual_status if self.workflow_status == "auto" else self.workflow_status
+        data["workflow_status_manual"] = self.workflow_status != "auto"
         return data
 
 
@@ -311,6 +321,10 @@ def discover_douyin_items(root: Path | None = None) -> list[DouyinItem]:
             ):
                 item.dubbed = True
                 item.dubbed_video_path = str(output_path.resolve())
+        workflow = _load_translation(root / "translations" / item.video_id / "workflow_status.json") or {}
+        saved_status = workflow.get("status", "auto")
+        item.workflow_status = saved_status if isinstance(saved_status, str) and saved_status in WORKFLOW_STATUSES else "auto"
+        item.workflow_status_updated_at = str(workflow.get("updated_at") or "")
         result.append(item)
 
     return sorted(result, key=lambda value: value.video_id, reverse=True)
@@ -354,6 +368,7 @@ def delete_douyin_item(
     video_id: str,
     *,
     root: Path | None = None,
+    item: DouyinItem | None = None,
 ) -> dict[str, Any] | None:
     """Delete one discovered video's source and generated artifacts from the library."""
     video_id = str(video_id).strip()
@@ -361,7 +376,9 @@ def delete_douyin_item(
         raise ValueError("视频 ID 格式不正确")
 
     root = (root or default_library_root()).resolve()
-    item = find_item(video_id, root)
+    if item is not None and item.video_id != video_id:
+        raise ValueError("视频素材与 ID 不匹配")
+    item = item or find_item(video_id, root)
     if not item:
         return None
 
@@ -491,3 +508,32 @@ def save_translation(
     (output_dir / "tiktok_caption_en.txt").write_text(tiktok_caption + "\n", encoding="utf-8")
     (output_dir / "transcript_en.txt").write_text(transcript_en + "\n", encoding="utf-8")
     return json_path
+
+
+WORKFLOW_STATUSES = {"auto", "published"}
+
+
+def save_workflow_status(item: DouyinItem, status: str, *, root: Path | None = None) -> dict[str, Any]:
+    """Persist only a workbench label, never change generated files or platform state."""
+    from datetime import datetime, timezone
+    import uuid
+
+    if status not in WORKFLOW_STATUSES:
+        raise ValueError("视频状态无效")
+    if not VIDEO_ID_RE.fullmatch(str(item.video_id)):
+        raise ValueError("视频 ID 格式不正确")
+    selected_root = (root or default_library_root()).resolve()
+    path = (selected_root / "translations" / item.video_id / "workflow_status.json").resolve()
+    if selected_root not in path.parents:
+        raise ValueError("状态文件不在素材目录内")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"status": status, "updated_at": datetime.now(timezone.utc).isoformat()}
+    temporary = path.with_name(f".workflow-{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    item.workflow_status = status
+    item.workflow_status_updated_at = payload["updated_at"]
+    return payload

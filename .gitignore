@@ -46,3 +46,53 @@ deployment/tiktok_studio/
 
 workflow_jobs.sqlite3
 workflow_jobs.sqlite3-*
+
+# secrets & credentials
+*.env
+!*.env.example
+*.pem
+*.key
+*password*.txt
+*cookie*.json
+*cookies*.txt
+tokens.json
+oauth_states.json
+.cloudflared/
+
+# nested independent repositories
+deployment/ecommerce-sandbox/
+C-workspace-migrated/github-export/
+
+# browser profiles / login state
+*profile*/
+xiaohongshu-login/
+**/.work/edge-*/
+
+# dependencies & build artifacts
+node_modules/
+dist/
+build/
+.render-temp/
+**/.hyperframes/
+hyperframes/**/temp/
+*.sqlite3
+*.sqlite3-*
+*.db
+
+# runtime state & media
+*.pid
+*.mp3
+*.wav
+*.m4a
+galleries/
+deployment/cloudflare/config.yml
+deployment/cloudflare/*.yml.before-*
+deployment/cloudflare/existing_cloudflared*.yml
+deployment/**/*.bak-*
+deployment/bgm_library/
+deployment/tiktok_music/
+*.exe
+*.dll
+*.pyd
+*.whl
+*.ttc

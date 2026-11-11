@@ -536,6 +536,24 @@ class ContentStoreTests(unittest.TestCase):
             self.assertFalse(result["speech_detected"])
             self.assertEqual(result["segments"], [])
 
+    @patch("douyin_translate_app.speech_pipeline._media_has_audio", return_value=False)
+    @patch("douyin_translate_app.speech_pipeline.speech_pipeline_health", return_value={"configured": True})
+    @patch("douyin_translate_app.speech_pipeline._run_stage")
+    def test_video_without_audio_stops_instead_of_becoming_no_speech(self, run_stage: Mock, _health: Mock, _has_audio: Mock):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            source = output_dir / "video-only.mp4"
+            source.write_bytes(b"fixture")
+            item = DouyinItem(
+                video_id="7643390718236495131",
+                video_path=str(source),
+                source_fingerprint="video-only-fingerprint",
+            )
+            with self.assertRaisesRegex(RuntimeError, "音轨"):
+                prepare_timed_translation(item, output_dir=output_dir)
+            self.assertFalse((output_dir / "asr_segments_zh.json").exists())
+            run_stage.assert_not_called()
+
     def test_dub_worker_progress_protocol_and_ffmpeg_time(self):
         parsed = _parse_worker_progress(
             'DUB_PROGRESS={"progress":55,"message":"正在编码高清画面"}'

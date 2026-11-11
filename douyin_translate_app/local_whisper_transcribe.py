@@ -2,10 +2,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
+import traceback
 from pathlib import Path
+from typing import Any
 
 
 PROGRESS_PREFIX = "SPEECH_PROGRESS="
+RESULT_PREFIX = "SPEECH_RESULT="
+ERROR_PREFIX = "SPEECH_ERROR="
+SAMPLE_RATE = 16000
+# Hyper-threads compete for the same AVX units; 4 threads measured faster than 8 on a 4C/8T laptop.
+DEFAULT_CPU_THREADS = max(1, min(4, os.cpu_count() or 4))
+_MODELS: dict[tuple, Any] = {}
 
 
 def _progress(percent: int, message: str) -> None:
@@ -44,16 +54,35 @@ def _resolve_runtime(model: str, device: str, compute_type: str) -> tuple[str, s
     return resolved_model, resolved_device, resolved_compute
 
 
-def _transcribe(args: argparse.Namespace, model_name: str, device: str, compute_type: str):
-    from faster_whisper import BatchedInferencePipeline, WhisperModel
+def _load_model(args: argparse.Namespace, model_name: str, device: str, compute_type: str):
+    cpu_threads = int(args.cpu_threads or DEFAULT_CPU_THREADS)
+    download_root = str(args.download_root.resolve())
+    key = (model_name, device, compute_type, download_root, cpu_threads)
+    model = _MODELS.get(key)
+    if model is not None:
+        _progress(5, f"复用已加载的本地语音模型 {model_name}")
+        return model
+    from faster_whisper import WhisperModel
 
     _progress(5, f"正在加载本地语音模型 {model_name}（首次使用会自动下载）")
     model = WhisperModel(
         model_name,
         device=device,
         compute_type=compute_type,
-        download_root=str(args.download_root.resolve()),
+        cpu_threads=cpu_threads,
+        download_root=download_root,
     )
+    _MODELS[key] = model
+    return model
+
+
+def _transcribe(args: argparse.Namespace, model_name: str, device: str, compute_type: str):
+    from faster_whisper import BatchedInferencePipeline, decode_audio
+
+    model = _load_model(args, model_name, device, compute_type)
+    _progress(8, "正在解码音频并检测人声片段")
+    audio = decode_audio(str(args.input.resolve()), sampling_rate=SAMPLE_RATE)
+    _progress(12, f"音频解码完成（{len(audio) / SAMPLE_RATE:.1f} 秒），正在准备识别")
     batch_size = int(args.batch_size or (8 if device == "cuda" else 4))
     options = {
         "language": args.language,
@@ -64,9 +93,12 @@ def _transcribe(args: argparse.Namespace, model_name: str, device: str, compute_
     }
     try:
         pipeline = BatchedInferencePipeline(model=model)
-        return pipeline.transcribe(str(args.input.resolve()), batch_size=batch_size, **options)
+        # Batched mode defaults to one segment per ~30 s VAD chunk; timestamps keep subtitle-sized segments.
+        result = pipeline.transcribe(audio, batch_size=batch_size, without_timestamps=False, **options)
     except (TypeError, AttributeError):
-        return model.transcribe(str(args.input.resolve()), **options)
+        result = model.transcribe(audio, **options)
+    _progress(15, f"正在用 {device.upper()} 识别中文原声")
+    return result
 
 
 def _collect_segments(raw_segments, info) -> list[dict]:
@@ -89,20 +121,26 @@ def _collect_segments(raw_segments, info) -> list[dict]:
     return segments
 
 
-def main() -> None:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Local Faster-Whisper transcription")
-    parser.add_argument("--input", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--serve", action="store_true", help="Keep models loaded and read JSON jobs from stdin")
+    parser.add_argument("--input", type=Path)
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--model", default="auto")
     parser.add_argument("--language", default="zh")
-    parser.add_argument("--download-root", type=Path, required=True)
+    parser.add_argument("--download-root", type=Path)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--compute-type", default="auto")
     parser.add_argument("--batch-size", type=int, default=0)
     parser.add_argument("--beam-size", type=int, default=1)
+    parser.add_argument("--cpu-threads", type=int, default=0)
     parser.add_argument("--source-fingerprint", default="")
-    args = parser.parse_args()
+    return parser
 
+
+def run_job(args: argparse.Namespace) -> dict:
+    if args.input is None or args.output_dir is None or args.download_root is None:
+        raise ValueError("--input, --output-dir and --download-root are required")
     if not args.input.is_file():
         raise FileNotFoundError(f"Input video not found: {args.input}")
     output_dir = args.output_dir.resolve()
@@ -112,12 +150,13 @@ def main() -> None:
     model_name, device, compute_type = _resolve_runtime(args.model, args.device, args.compute_type)
     try:
         raw_segments, info = _transcribe(args, model_name, device, compute_type)
-        _progress(15, f"正在用 {device.upper()} 识别中文原声")
         segments = _collect_segments(raw_segments, info)
     except Exception:
         if args.device != "auto" or device != "cuda":
             raise
         # Auto mode transparently recovers from a mismatched GPU driver/runtime.
+        for key in [key for key in _MODELS if key[1] == "cuda"]:
+            _MODELS.pop(key, None)
         model_name = "small" if str(args.model).lower() == "auto" else str(args.model)
         device, compute_type = "cpu", "int8"
         _progress(8, "GPU 语音识别未就绪，正在切换 CPU 高速模式")
@@ -149,20 +188,38 @@ def main() -> None:
         _progress(100, f"中文原声识别完成，共 {len(segments)} 段")
     else:
         _progress(100, "未检测到清晰中文人声，发布副标题保留，口播生成暂停")
-    print(
-        json.dumps(
-            {
-                "status": "complete",
-                "model": model_name,
-                "device": device,
-                "segments": len(segments),
-                "speech_detected": bool(segments),
-                "characters": len(transcript),
-                "output_dir": str(output_dir),
-            },
-            ensure_ascii=False,
-        )
-    )
+    return {
+        "status": "complete",
+        "model": model_name,
+        "device": device,
+        "segments": len(segments),
+        "speech_detected": bool(segments),
+        "characters": len(transcript),
+        "output_dir": str(output_dir),
+    }
+
+
+def serve(parser: argparse.ArgumentParser, stdin=None) -> None:
+    """One JSON request per line: {"argv": [...]}; replies with a RESULT or ERROR line."""
+    for line in stdin or sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            argv = json.loads(line).get("argv") or []
+            summary = run_job(parser.parse_args([str(value) for value in argv]))
+            print(RESULT_PREFIX + json.dumps(summary, ensure_ascii=False), flush=True)
+        except (Exception, SystemExit) as exc:
+            payload = {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()[-2500:]}
+            print(ERROR_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def main() -> None:
+    parser = _build_parser()
+    args = parser.parse_args()
+    if args.serve:
+        serve(parser)
+        return
+    print(json.dumps(run_job(args), ensure_ascii=False))
 
 
 if __name__ == "__main__":

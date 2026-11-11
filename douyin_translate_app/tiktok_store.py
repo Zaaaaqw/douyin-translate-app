@@ -15,7 +15,7 @@ DEPLOY_DIR = PROJECT_ROOT / "deployment" / "cloudflare"
 DATA_DIR = PROJECT_ROOT / "deployment" / "tiktok"
 CREDENTIALS_FILE = DEPLOY_DIR / "tiktok_credentials.env"
 TOKENS_FILE = DATA_DIR / "tokens.json"
-JOBS_FILE = DATA_DIR / "publish_jobs.json"
+JOBS_FILE = Path(os.getenv("TIKTOK_JOBS_FILE") or (DATA_DIR / "publish_jobs.json"))
 OAUTH_STATES_FILE = DATA_DIR / "oauth_states.json"
 STORE_LOCK = threading.RLock()
 
@@ -80,7 +80,7 @@ class TikTokConfig:
             client_key=value("TIKTOK_CLIENT_KEY"),
             client_secret=client_secret,
             redirect_uri=redirect_uri,
-            scopes=value("TIKTOK_SCOPES", "user.info.basic,video.publish"),
+            scopes=value("TIKTOK_SCOPES", "user.info.basic,video.publish,video.upload"),
             oauth_mode=oauth_mode,
             transfer_mode=transfer_mode,
             media_base_url=value(
@@ -194,8 +194,16 @@ def save_publish_job(video_id: str, job: dict[str, Any]) -> dict[str, Any]:
         return current
 
 
-def load_publish_job(video_id: str) -> dict[str, Any]:
+def load_publish_jobs() -> dict[str, dict[str, Any]]:
+    """Read the small publish ledger once for workflow list/reconciliation."""
     with STORE_LOCK:
         jobs = _read_json(JOBS_FILE, {})
-        value = jobs.get(video_id, {}) if isinstance(jobs, dict) else {}
-        return value if isinstance(value, dict) else {}
+        return {
+            str(video_id): dict(value)
+            for video_id, value in jobs.items()
+            if isinstance(value, dict)
+        } if isinstance(jobs, dict) else {}
+
+
+def load_publish_job(video_id: str) -> dict[str, Any]:
+    return load_publish_jobs().get(video_id, {})

@@ -4,7 +4,9 @@ import argparse
 import json
 import math
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import requests
@@ -33,9 +35,13 @@ SYSTEM_PROMPT = """你是短视频字幕校对与美式英语配音翻译专家�
 """
 
 
+_PRINT_LOCK = threading.Lock()
+
+
 def _progress(percent: int, message: str) -> None:
     payload = {"progress": max(0, min(100, int(percent))), "message": str(message)}
-    print(PROGRESS_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
+    with _PRINT_LOCK:
+        print(PROGRESS_PREFIX + json.dumps(payload, ensure_ascii=False), flush=True)
 
 
 def _request_batch(config, reference: str, batch: list[dict], attempts: int = 3) -> dict:
@@ -140,6 +146,23 @@ def _translate_batch_validated(config, reference: str, batch: list[dict], attemp
     )
 
 
+def _translate_batches(config, reference: str, batches: list[list[dict]], concurrency: int) -> list[dict[int, dict]]:
+    """Translate batches in parallel; results keep the original batch order."""
+    results: list[dict[int, dict] | None] = [None] * len(batches)
+    executor = ThreadPoolExecutor(max_workers=max(1, min(int(concurrency), len(batches))), thread_name_prefix="asr-translate")
+    try:
+        futures = {
+            executor.submit(_translate_batch_validated, config, reference, batch): position
+            for position, batch in enumerate(batches)
+        }
+        for done, future in enumerate(as_completed(futures), 1):
+            results[futures[future]] = future.result()
+            _progress(5 + int(done / len(batches) * 90), f"英文字幕翻译完成 {done}/{len(batches)} 批")
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+    return [result or {} for result in results]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Correct and translate timed ASR segments")
     parser.add_argument("--input", type=Path, required=True)
@@ -147,6 +170,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--voice-rate", type=float, default=1.12)
     parser.add_argument("--batch-size", type=int, default=24)
+    parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--source-fingerprint", default="")
     args = parser.parse_args()
 
@@ -172,11 +196,9 @@ def main() -> None:
         )
 
     batch_size = max(1, int(args.batch_size))
-    total_batches = max(1, math.ceil(len(indexed) / batch_size))
-    _progress(2, f"正在分段翻译 {len(indexed)} 条字幕")
-    for batch_number, offset in enumerate(range(0, len(indexed), batch_size), 1):
-        batch = indexed[offset : offset + batch_size]
-        by_index = _translate_batch_validated(config, reference, batch)
+    batches = [indexed[offset : offset + batch_size] for offset in range(0, len(indexed), batch_size)]
+    _progress(2, f"正在分段翻译 {len(indexed)} 条字幕（{len(batches)} 批，最多 {max(1, args.concurrency)} 批并发）")
+    for batch, by_index in zip(batches, _translate_batches(config, reference, batches, args.concurrency)):
         for source in batch:
             item = by_index.get(source["index"])
             if not item:
@@ -194,10 +216,6 @@ def main() -> None:
                     "text_en": text_en,
                 }
             )
-        _progress(
-            5 + int(batch_number / total_batches * 90),
-            f"英文字幕翻译完成 {batch_number}/{total_batches} 批",
-        )
 
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
